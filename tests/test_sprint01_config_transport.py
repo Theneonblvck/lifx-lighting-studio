@@ -666,7 +666,9 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
             ports.append(s.getsockname()[1])
             s.close()
 
+        rt_tmp = tempfile.TemporaryDirectory()
         env = dict(os.environ)
+        env["LIFX_RUNTIME_DIR"] = rt_tmp.name
         env["LIFX_LOOPBACK_ONLY"] = "1"
         env["LIFX_DISCOVERY_TARGETS"] = f"127.0.0.1:{ports[0]},127.0.0.1:{ports[1]}"
         env["LIFX_DISCOVERY_TIMEOUT"] = "0.12"
@@ -729,6 +731,7 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
                 top_fx.stop()
             if bot_fx:
                 bot_fx.stop()
+            rt_tmp.cleanup()
             part_b_thread.join(timeout=5.0)
         if errors:
             raise errors[0]

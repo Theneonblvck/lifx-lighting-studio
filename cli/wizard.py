@@ -234,7 +234,10 @@ MOOD_OPTIONS: List[Tuple[str, str, str]] = [
 ]
 
 
-def wizard_mood(on_apply: Optional[Callable] = None) -> Optional[dict]:
+def wizard_mood(
+    on_apply: Optional[Callable] = None,
+    before_deploy: Optional[Callable[[], None]] = None,
+) -> Optional[dict]:
     """4-step mood-driven FX recommender with live TrueColor preview, save, and deploy."""
     state = {
         "vibe": "hearth",
@@ -319,7 +322,13 @@ def wizard_mood(on_apply: Optional[Callable] = None) -> Optional[dict]:
                 result = {"kind": "preset", "preset": base_key, "base": base_key, "variant": variant, "modifiers": mods}
 
                 if action == "tweak":
-                    return wizard_fx(initial_base=base_key, initial_variant=variant, initial_mods=mods, on_apply=on_apply)
+                    return wizard_fx(
+                        initial_base=base_key,
+                        initial_variant=variant,
+                        initial_mods=mods,
+                        on_apply=on_apply,
+                        before_deploy=before_deploy,
+                    )
 
                 if action in ("save_only", "deploy_daemon", "deploy_agent"):
                     default_name = f"{state['vibe']}_{state['twist']}" if state["twist"] != "pure" else f"my_{state['vibe']}"
@@ -330,15 +339,27 @@ def wizard_mood(on_apply: Optional[Callable] = None) -> Optional[dict]:
                     print(f"\n  {FG_GREEN}✓ Saved custom preset '{cname}' -> config/custom_presets.json{RESET}")
 
                     if action == "deploy_daemon":
+                        if before_deploy:
+                            before_deploy()
                         ok, msg, _pid = deploy.deploy_background_daemon(
-                            "preset", cname, variant=variant, modifiers=mods.to_dict()
+                            "preset", cname, variant=variant, modifiers=mods.to_dict(), exclude_pid=os.getpid()
                         )
                         print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
+                        if ok:
+                            result["deployed"] = "daemon"
+                        result["deploy_ok"] = ok
+                        result["deploy_msg"] = msg
                     elif action == "deploy_agent":
+                        if before_deploy:
+                            before_deploy()
                         ok, msg = deploy.install_launchagent(
-                            "preset", cname, variant=variant, modifiers=mods.to_dict(), dry_run=False
+                            "preset", cname, variant=variant, modifiers=mods.to_dict(), dry_run=False, exclude_pid=os.getpid()
                         )
                         print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
+                        if ok:
+                            result["deployed"] = "launchagent"
+                        result["deploy_ok"] = ok
+                        result["deploy_msg"] = msg
 
                 if on_apply:
                     on_apply(result)
@@ -357,6 +378,7 @@ def wizard_fx(
     initial_variant: Optional[str] = None,
     initial_mods: Optional[ModifierSpec] = None,
     on_apply: Optional[Callable] = None,
+    before_deploy: Optional[Callable[[], None]] = None,
 ) -> Optional[dict]:
     """Guided step-by-step custom FX preset sculptor with TrueColor swatch catalog."""
     base_key = initial_base or "solstice"
@@ -439,14 +461,30 @@ def wizard_fx(
                     default_idx=1,
                     allow_back=False,
                 )
-                if next_act == "daemon":
-                    ok, msg, _pid = deploy.deploy_background_daemon("preset", cname, variant=variant, modifiers=mods.to_dict())
-                    print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
-                elif next_act == "agent":
-                    ok, msg = deploy.install_launchagent("preset", cname, variant=variant, modifiers=mods.to_dict(), dry_run=False)
-                    print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
-
                 res = {"kind": "preset", "preset": cname, "base": base_key, "variant": variant, "modifiers": mods}
+                if next_act == "daemon":
+                    if before_deploy:
+                        before_deploy()
+                    ok, msg, _pid = deploy.deploy_background_daemon(
+                        "preset", cname, variant=variant, modifiers=mods.to_dict(), exclude_pid=os.getpid()
+                    )
+                    print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
+                    if ok:
+                        res["deployed"] = "daemon"
+                    res["deploy_ok"] = ok
+                    res["deploy_msg"] = msg
+                elif next_act == "agent":
+                    if before_deploy:
+                        before_deploy()
+                    ok, msg = deploy.install_launchagent(
+                        "preset", cname, variant=variant, modifiers=mods.to_dict(), dry_run=False, exclude_pid=os.getpid()
+                    )
+                    print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
+                    if ok:
+                        res["deployed"] = "launchagent"
+                    res["deploy_ok"] = ok
+                    res["deploy_msg"] = msg
+
                 if on_apply:
                     on_apply(res)
                 return res
@@ -512,7 +550,10 @@ def _print_cue_timeline(cues: List[dict]):
         )
 
 
-def wizard_show(on_apply: Optional[Callable] = None) -> Optional[dict]:
+def wizard_show(
+    on_apply: Optional[Callable] = None,
+    before_deploy: Optional[Callable[[], None]] = None,
+) -> Optional[dict]:
     """Guided multi-cue playlist orchestration builder with visual timeline."""
     pl_name = "my_show"
     pl_desc = "Custom orchestrated FX show"
@@ -606,14 +647,30 @@ def wizard_show(on_apply: Optional[Callable] = None) -> Optional[dict]:
                     default_idx=1,
                     allow_back=False,
                 )
-                if next_act == "daemon":
-                    ok, msg, _pid = deploy.deploy_background_daemon("playlist", pl_name, loop=loop)
-                    print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
-                elif next_act == "agent":
-                    ok, msg = deploy.install_launchagent("playlist", pl_name, loop=loop, dry_run=False)
-                    print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
-
                 res = {"kind": "playlist", "playlist": pl_name}
+                if next_act == "daemon":
+                    if before_deploy:
+                        before_deploy()
+                    ok, msg, _pid = deploy.deploy_background_daemon(
+                        "playlist", pl_name, loop=loop, exclude_pid=os.getpid()
+                    )
+                    print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
+                    if ok:
+                        res["deployed"] = "daemon"
+                    res["deploy_ok"] = ok
+                    res["deploy_msg"] = msg
+                elif next_act == "agent":
+                    if before_deploy:
+                        before_deploy()
+                    ok, msg = deploy.install_launchagent(
+                        "playlist", pl_name, loop=loop, dry_run=False, exclude_pid=os.getpid()
+                    )
+                    print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
+                    if ok:
+                        res["deployed"] = "launchagent"
+                    res["deploy_ok"] = ok
+                    res["deploy_msg"] = msg
+
                 if on_apply:
                     on_apply(res)
                 return res
@@ -626,7 +683,11 @@ def wizard_show(on_apply: Optional[Callable] = None) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 
 
-def wizard_deploy(on_apply: Optional[Callable] = None, skip_lan_probe: bool = False) -> Optional[dict]:
+def wizard_deploy(
+    on_apply: Optional[Callable] = None,
+    skip_lan_probe: bool = False,
+    before_deploy: Optional[Callable[[], None]] = None,
+) -> Optional[dict]:
     """Guided deployment wizard: inspects fixtures/conflicts, picks target & runtime mode."""
     target_mode = "preset"
     target_name = "solstice"
@@ -664,9 +725,11 @@ def wizard_deploy(on_apply: Optional[Callable] = None, skip_lan_probe: bool = Fa
                     allow_back=False,
                 )
                 if cont == "stop_all":
-                    actions = deploy.stop_conflicting_streamers(unload_agents=True)
+                    if before_deploy:
+                        before_deploy()
+                    actions = deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True)
                     print(f"  {FG_GREEN}{'; '.join(actions) if actions else 'Nothing active to stop.'}{RESET}")
-                    return None
+                    return {"kind": "stopped_all", "stopped_all": True, "actions": actions}
                 step = 2
 
             elif step == 2:
@@ -735,12 +798,20 @@ def wizard_deploy(on_apply: Optional[Callable] = None, skip_lan_probe: bool = Fa
                 if not _ask_bool("Confirm deployment? (Existing LIFX streamers will be stopped cleanly)", default=True, allow_back=True):
                     raise WizardCancelled()
 
+                if before_deploy:
+                    before_deploy()
                 if deploy_mode == "daemon":
-                    ok, msg, _pid = deploy.deploy_background_daemon(target_mode, target_name, variant=variant, modifiers=mods)
+                    ok, msg, _pid = deploy.deploy_background_daemon(
+                        target_mode, target_name, variant=variant, modifiers=mods, exclude_pid=os.getpid()
+                    )
                 else:
-                    ok, msg = deploy.install_launchagent(target_mode, target_name, variant=variant, modifiers=mods, dry_run=False)
+                    ok, msg = deploy.install_launchagent(
+                        target_mode, target_name, variant=variant, modifiers=mods, dry_run=False, exclude_pid=os.getpid()
+                    )
                 print(f"\n  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
-                res = {"kind": target_mode, target_mode: target_name, "variant": variant}
+                res = {"kind": target_mode, target_mode: target_name, "variant": variant, "deploy_ok": ok, "deploy_msg": msg}
+                if ok:
+                    res["deployed"] = deploy_mode
                 if on_apply:
                     on_apply(res)
                 return res
@@ -753,7 +824,12 @@ def wizard_deploy(on_apply: Optional[Callable] = None, skip_lan_probe: bool = Fa
 # ---------------------------------------------------------------------------
 
 
-def run_wizard(track: Optional[str] = None, on_apply: Optional[Callable] = None, skip_lan_probe: bool = False) -> Optional[dict]:
+def run_wizard(
+    track: Optional[str] = None,
+    on_apply: Optional[Callable] = None,
+    skip_lan_probe: bool = False,
+    before_deploy: Optional[Callable[[], None]] = None,
+) -> Optional[dict]:
     """Run either a specific wizard track (`mood|fx|show|deploy`) or the top-level Wizard Hub."""
     try:
         chosen = track
@@ -772,13 +848,13 @@ def run_wizard(track: Optional[str] = None, on_apply: Optional[Callable] = None,
             )
 
         if chosen == "mood":
-            return wizard_mood(on_apply=on_apply)
+            return wizard_mood(on_apply=on_apply, before_deploy=before_deploy)
         if chosen == "fx":
-            return wizard_fx(on_apply=on_apply)
+            return wizard_fx(on_apply=on_apply, before_deploy=before_deploy)
         if chosen == "show":
-            return wizard_show(on_apply=on_apply)
+            return wizard_show(on_apply=on_apply, before_deploy=before_deploy)
         if chosen == "deploy":
-            return wizard_deploy(on_apply=on_apply, skip_lan_probe=skip_lan_probe)
+            return wizard_deploy(on_apply=on_apply, skip_lan_probe=skip_lan_probe, before_deploy=before_deploy)
         raise ValueError(f"Unknown wizard track '{chosen}'")
     except WizardCancelled:
         print(f"\n{DIM}Wizard exited cleanly.{RESET}")

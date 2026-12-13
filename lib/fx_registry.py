@@ -9,6 +9,7 @@ thread-safe real-time synthesis & seamless cross-dissolve engine.
 from dataclasses import asdict, dataclass
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -240,13 +241,121 @@ BUILTIN_PRESETS = {
 
 
 # ---------------------------------------------------------------------------
-# JSON Persistence (Atomic Writes)
+# JSON Persistence (Atomic Writes, Identifier Validation & Corrupt Recovery)
 # ---------------------------------------------------------------------------
 
 
+class ConfigLoadError(RuntimeError):
+    """Raised when a user JSON config file is malformed or schema-broken."""
+
+    def __init__(self, path: str, reason: str):
+        self.path = path
+        self.reason = reason
+        super().__init__(
+            f"Config file '{path}' is invalid ({reason}). Fix or back up the file before modifying it."
+        )
+
+
+def get_config_dir(config_dir: Optional[str] = None) -> str:
+    """Resolve config directory: explicit arg -> LIFX_CONFIG_DIR -> repo config/."""
+    if config_dir:
+        return os.path.abspath(config_dir)
+    env_dir = os.environ.get("LIFX_CONFIG_DIR", "").strip()
+    if env_dir:
+        return os.path.abspath(env_dir)
+    return CONFIG_DIR
+
+
+def get_custom_presets_path(config_dir: Optional[str] = None) -> str:
+    """Resolve custom_presets.json path (preserving CUSTOM_PRESETS_PATH monkeypatch compat)."""
+    if config_dir:
+        return os.path.join(os.path.abspath(config_dir), "custom_presets.json")
+    env_dir = os.environ.get("LIFX_CONFIG_DIR", "").strip()
+    if env_dir:
+        return os.path.join(os.path.abspath(env_dir), "custom_presets.json")
+    return CUSTOM_PRESETS_PATH
+
+
+def get_playlists_path(config_dir: Optional[str] = None) -> str:
+    """Resolve playlists.json path (preserving PLAYLISTS_PATH monkeypatch compat)."""
+    if config_dir:
+        return os.path.join(os.path.abspath(config_dir), "playlists.json")
+    env_dir = os.environ.get("LIFX_CONFIG_DIR", "").strip()
+    if env_dir:
+        return os.path.join(os.path.abspath(env_dir), "playlists.json")
+    return PLAYLISTS_PATH
+
+
+def validate_identifier(name: str, kind: str = "preset") -> str:
+    """Validate and normalize a preset or playlist identifier for creation/saving."""
+    label = kind.capitalize()
+    if not isinstance(name, str):
+        raise ValueError(f"{label} name must be a string")
+    raw = name.strip()
+    if not raw:
+        raise ValueError(f"{label} name cannot be empty or whitespace-only")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError(f"{label} name contains invalid control characters")
+    low_raw = raw.lower()
+    if low_raw.startswith(("playlist:", "preset:")):
+        raise ValueError(f"{label} name '{raw}' cannot use reserved prefix ('playlist:' or 'preset:')")
+    if any(ch in raw for ch in (":", "@", "/", "\\")):
+        raise ValueError(f"{label} name '{raw}' cannot contain ':', '@', '/', or '\\'")
+    if raw.startswith((".", "-")):
+        raise ValueError(f"{label} name '{raw}' cannot start with '.' or '-'")
+    clean = re.sub(r"\s+", "_", low_raw)
+    if clean.isdigit():
+        raise ValueError(
+            f"{label} name '{clean}' cannot be a bare number (collides with TUI 1-9 jump hotkeys)"
+        )
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", clean):
+        raise ValueError(
+            f"{label} name '{raw}' must contain only letters, digits, '_' or '-' (1-64 chars)"
+        )
+    return clean
+
+
+def _emit_config_warning(msg: str, warnings_out: Optional[List[str]] = None):
+    if warnings_out is not None:
+        warnings_out.append(msg)
+    sys.stderr.write(f"[WARN] {msg}\n")
+    sys.stderr.flush()
+
+
+def _validate_preset_entry(entry) -> Optional[str]:
+    if not isinstance(entry, dict):
+        return "entry must be a JSON object"
+    base = entry.get("base")
+    if not isinstance(base, str) or not base.strip():
+        return "missing or invalid 'base' preset string"
+    var = entry.get("variant")
+    if var is not None and not isinstance(var, str):
+        return "'variant' must be a string or null"
+    mods = entry.get("modifiers")
+    if mods is not None and not isinstance(mods, dict):
+        return "'modifiers' must be a JSON object"
+    return None
+
+
+def _validate_playlist_entry(entry) -> Optional[str]:
+    if not isinstance(entry, dict):
+        return "entry must be a JSON object"
+    cues = entry.get("cues")
+    if not isinstance(cues, list):
+        return "missing or invalid 'cues' list"
+    for idx, cue in enumerate(cues):
+        if not isinstance(cue, dict):
+            return f"cue #{idx + 1} must be a JSON object"
+        preset = cue.get("preset")
+        if not isinstance(preset, str) or not preset.strip():
+            return f"cue #{idx + 1} missing valid 'preset' string"
+    return None
+
+
 def _atomic_write_json(path: str, payload: dict):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=os.path.dirname(path))
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
@@ -258,27 +367,57 @@ def _atomic_write_json(path: str, payload: dict):
         raise
 
 
-def load_custom_presets() -> Dict[str, dict]:
-    if not os.path.exists(CUSTOM_PRESETS_PATH):
+def load_custom_presets(
+    strict: bool = False,
+    config_dir: Optional[str] = None,
+    warnings_out: Optional[List[str]] = None,
+) -> Dict[str, dict]:
+    path = get_custom_presets_path(config_dir)
+    if not os.path.exists(path):
         return {}
     try:
-        with open(CUSTOM_PRESETS_PATH, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        return data.get("presets", {}) if isinstance(data, dict) else {}
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        if strict:
+            raise ConfigLoadError(path, f"malformed JSON: {exc}") from exc
+        _emit_config_warning(f"Ignoring malformed custom presets file '{path}': {exc}", warnings_out)
         return {}
 
+    if not isinstance(data, dict) or not isinstance(data.get("presets"), dict):
+        reason = "expected top-level JSON object with a 'presets' object"
+        if strict:
+            raise ConfigLoadError(path, reason)
+        _emit_config_warning(f"Ignoring schema-broken custom presets file '{path}': {reason}", warnings_out)
+        return {}
 
-def save_custom_preset(name: str, base: str, variant: Optional[str], modifiers: ModifierSpec, description: str = "") -> dict:
-    clean_name = name.strip().lower().replace(" ", "_")
-    if not clean_name:
-        raise ValueError("Preset name cannot be empty")
+    out: Dict[str, dict] = {}
+    for key, entry in data["presets"].items():
+        err = _validate_preset_entry(entry)
+        if err:
+            if strict:
+                raise ConfigLoadError(path, f"malformed preset entry '{key}': {err}")
+            _emit_config_warning(f"Skipping malformed custom preset '{key}' in '{path}': {err}", warnings_out)
+            continue
+        out[key] = entry
+    return out
+
+
+def save_custom_preset(
+    name: str,
+    base: str,
+    variant: Optional[str],
+    modifiers: ModifierSpec,
+    description: str = "",
+    config_dir: Optional[str] = None,
+) -> dict:
+    clean_name = validate_identifier(name, kind="preset")
     if clean_name in BUILTIN_PRESETS:
         raise ValueError(f"'{clean_name}' is a built-in preset name; choose a unique custom name")
     if base not in BUILTIN_PRESETS:
         raise ValueError(f"Unknown base preset '{base}'")
     _validate_variant_for_meta(base, BUILTIN_PRESETS[base], variant)
-    presets = load_custom_presets()
+    presets = load_custom_presets(strict=True, config_dir=config_dir)
     entry = {
         "base": base,
         "variant": variant or BUILTIN_PRESETS[base]["default_variant"],
@@ -286,16 +425,16 @@ def save_custom_preset(name: str, base: str, variant: Optional[str], modifiers: 
         "modifiers": modifiers.to_dict(),
     }
     presets[clean_name] = entry
-    _atomic_write_json(CUSTOM_PRESETS_PATH, {"version": 1, "presets": presets})
+    _atomic_write_json(get_custom_presets_path(config_dir), {"version": 1, "presets": presets})
     return entry
 
 
-def delete_custom_preset(name: str) -> bool:
-    presets = load_custom_presets()
+def delete_custom_preset(name: str, config_dir: Optional[str] = None) -> bool:
+    presets = load_custom_presets(strict=True, config_dir=config_dir)
     if name not in presets:
         return False
     del presets[name]
-    _atomic_write_json(CUSTOM_PRESETS_PATH, {"version": 1, "presets": presets})
+    _atomic_write_json(get_custom_presets_path(config_dir), {"version": 1, "presets": presets})
     return True
 
 
@@ -309,7 +448,12 @@ def _validate_variant_for_meta(preset_name: str, meta: dict, variant: Optional[s
         raise ValueError(f"Unknown variant '{variant}' for preset '{preset_name}'. Available: {', '.join(valid_variants)}")
 
 
-def resolve_preset(name: str, variant_override: Optional[str] = None, mod_override: Optional[ModifierSpec] = None):
+def resolve_preset(
+    name: str,
+    variant_override: Optional[str] = None,
+    mod_override: Optional[ModifierSpec] = None,
+    config_dir: Optional[str] = None,
+):
     """Resolve either a built-in or custom preset into (base_key, variant, modifiers, meta)."""
     if name in BUILTIN_PRESETS:
         meta = BUILTIN_PRESETS[name]
@@ -325,7 +469,7 @@ def resolve_preset(name: str, variant_override: Optional[str] = None, mod_overri
             "fade_factor": meta["fade_factor"],
         }
 
-    customs = load_custom_presets()
+    customs = load_custom_presets(strict=False, config_dir=config_dir)
     if name in customs:
         c = customs[name]
         base = c["base"]
@@ -345,47 +489,76 @@ def resolve_preset(name: str, variant_override: Optional[str] = None, mod_overri
             "fade_factor": meta["fade_factor"],
         }
 
-    raise ValueError(f"Unknown preset '{name}'. Available: {', '.join(list_all_preset_names())}")
+    raise ValueError(f"Unknown preset '{name}'. Available: {', '.join(list_all_preset_names(config_dir=config_dir))}")
 
 
-def list_all_preset_names() -> List[str]:
-    return list(BUILTIN_PRESETS.keys()) + sorted(load_custom_presets().keys())
+def list_all_preset_names(config_dir: Optional[str] = None) -> List[str]:
+    return list(BUILTIN_PRESETS.keys()) + sorted(load_custom_presets(strict=False, config_dir=config_dir).keys())
 
 
-def load_playlists() -> Dict[str, dict]:
-    if not os.path.exists(PLAYLISTS_PATH):
+def load_playlists(
+    strict: bool = False,
+    config_dir: Optional[str] = None,
+    warnings_out: Optional[List[str]] = None,
+) -> Dict[str, dict]:
+    path = get_playlists_path(config_dir)
+    if not os.path.exists(path):
         return {}
     try:
-        with open(PLAYLISTS_PATH, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        return data.get("playlists", {}) if isinstance(data, dict) else {}
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        if strict:
+            raise ConfigLoadError(path, f"malformed JSON: {exc}") from exc
+        _emit_config_warning(f"Ignoring malformed playlists file '{path}': {exc}", warnings_out)
         return {}
 
+    if not isinstance(data, dict) or not isinstance(data.get("playlists"), dict):
+        reason = "expected top-level JSON object with a 'playlists' object"
+        if strict:
+            raise ConfigLoadError(path, reason)
+        _emit_config_warning(f"Ignoring schema-broken playlists file '{path}': {reason}", warnings_out)
+        return {}
 
-def save_playlist(name: str, description: str, cues: List[dict], loop: bool = True) -> dict:
-    clean_name = name.strip().lower().replace(" ", "_")
-    if not clean_name:
-        raise ValueError("Playlist name cannot be empty")
+    out: Dict[str, dict] = {}
+    for key, entry in data["playlists"].items():
+        err = _validate_playlist_entry(entry)
+        if err:
+            if strict:
+                raise ConfigLoadError(path, f"malformed playlist entry '{key}': {err}")
+            _emit_config_warning(f"Skipping malformed playlist '{key}' in '{path}': {err}", warnings_out)
+            continue
+        out[key] = entry
+    return out
+
+
+def save_playlist(
+    name: str,
+    description: str,
+    cues: List[dict],
+    loop: bool = True,
+    config_dir: Optional[str] = None,
+) -> dict:
+    clean_name = validate_identifier(name, kind="playlist")
     if not cues:
         raise ValueError("Playlist must contain at least one cue")
-    playlists = load_playlists()
+    playlists = load_playlists(strict=True, config_dir=config_dir)
     entry = {
         "description": description.strip() or "Custom FX orchestration playlist",
         "loop": bool(loop),
         "cues": cues,
     }
     playlists[clean_name] = entry
-    _atomic_write_json(PLAYLISTS_PATH, {"version": 1, "playlists": playlists})
+    _atomic_write_json(get_playlists_path(config_dir), {"version": 1, "playlists": playlists})
     return entry
 
 
-def delete_playlist(name: str) -> bool:
-    playlists = load_playlists()
+def delete_playlist(name: str, config_dir: Optional[str] = None) -> bool:
+    playlists = load_playlists(strict=True, config_dir=config_dir)
     if name not in playlists:
         return False
     del playlists[name]
-    _atomic_write_json(PLAYLISTS_PATH, {"version": 1, "playlists": playlists})
+    _atomic_write_json(get_playlists_path(config_dir), {"version": 1, "playlists": playlists})
     return True
 
 
@@ -959,6 +1132,12 @@ class OrchestratorEngine:
                 return
             prv = (self.cue_index - 1) % len(self.playlist_cues)
             self._apply_cue(prv)
+
+    def set_paused(self, paused: bool) -> bool:
+        with self._lock:
+            self.paused = bool(paused)
+            self.last_status_msg = "Paused" if self.paused else "Resumed"
+            return self.paused
 
     def toggle_pause(self) -> bool:
         with self._lock:

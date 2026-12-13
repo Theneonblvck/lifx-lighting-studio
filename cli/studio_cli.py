@@ -37,8 +37,15 @@ from cli.tui import (
     RESET,
     render_tube_bar,
 )
+from lib.daemon_ipc import (
+    DaemonIPCError,
+    DaemonIPCServer,
+    query_daemon_telemetry,
+    send_daemon_command,
+)
 from lib.fx_registry import (
     BUILTIN_PRESETS,
+    ConfigLoadError,
     ModifierSpec,
     OrchestratorEngine,
     delete_custom_preset,
@@ -59,15 +66,27 @@ from lib.lan_engine import (
 )
 
 
-def _add_modifier_args(parser: argparse.ArgumentParser, use_none_defaults: bool = False):
-    parser.add_argument("--variant", default=None, help="Preset variant (e.g. hearth, golden_hour, velvet, lowtide)")
+def _add_modifier_args(parser: argparse.ArgumentParser, use_none_defaults: bool = False, include_variant: bool = True):
+    if include_variant:
+        parser.add_argument("--variant", default=None, help="Preset variant (e.g. hearth, golden_hour, velvet, lowtide)")
     parser.add_argument("--brightness", type=float, default=None if use_none_defaults else 1.0, help="Brightness scale (0.15–2.0)")
     parser.add_argument("--speed", type=float, default=None if use_none_defaults else 1.0, help="Speed scale (0.20–3.0)")
     parser.add_argument("--hue-shift", type=float, default=None if use_none_defaults else 0.0, help="Hue rotation in degrees (-180..+180)")
     parser.add_argument("--sat-scale", type=float, default=None if use_none_defaults else 1.0, help="Saturation multiplier (0.0–1.5)")
     parser.add_argument("--kelvin-offset", type=float, default=None if use_none_defaults else 0.0, help="Kelvin shift (-1500..+2000)")
-    parser.add_argument("--flip-vertical", action="store_true", default=None if use_none_defaults else False, help="Swap Top and Bottom fixture roles")
-    parser.add_argument("--mirror-horizontal", action="store_true", default=None if use_none_defaults else False, help="Reverse left-to-right zone order")
+
+    flip_grp = parser.add_mutually_exclusive_group()
+    flip_grp.add_argument("--flip-vertical", dest="flip_vertical", action="store_true", default=argparse.SUPPRESS, help="Swap Top and Bottom fixture roles")
+    flip_grp.add_argument("--no-flip-vertical", dest="flip_vertical", action="store_false", default=argparse.SUPPRESS, help="Disable Top/Bottom vertical role swap")
+
+    mir_grp = parser.add_mutually_exclusive_group()
+    mir_grp.add_argument("--mirror-horizontal", dest="mirror_horizontal", action="store_true", default=argparse.SUPPRESS, help="Reverse left-to-right zone order")
+    mir_grp.add_argument("--no-mirror-horizontal", dest="mirror_horizontal", action="store_false", default=argparse.SUPPRESS, help="Disable left-to-right horizontal mirroring")
+
+    parser.set_defaults(
+        flip_vertical=None if use_none_defaults else False,
+        mirror_horizontal=None if use_none_defaults else False,
+    )
 
 
 def _mods_from_args(args, base_mods: Optional[ModifierSpec] = None) -> ModifierSpec:
@@ -182,10 +201,35 @@ def cmd_status(args):
     else:
         print(f"  {DIM}(none running){RESET}")
 
+    telem = query_daemon_telemetry()
     dstate = deploy.read_daemon_state()
-    if dstate:
+    if telem:
+        cstate = str(telem.get("connection_state") or "waiting").upper()
+        paused_s = f" {FG_AMBER}[PAUSED]{RESET}" if telem.get("paused") else ""
+        var_s = f" [{telem['variant']}]" if telem.get("variant") else ""
+        mods = telem.get("modifiers") or {}
+        print(
+            f"\n{BOLD}Detached Daemon (Live IPC):{RESET} {FG_GREEN}{cstate}{RESET}{paused_s} "
+            f"(PID {telem.get('pid')}, up {telem.get('uptime_sec', 0.0):.1f}s, "
+            f"{telem.get('fixtures_count', 0)} fixtures, {telem.get('packets_sent', 0)} pkts)"
+        )
+        print(
+            f"  Active : {BOLD}{FG_WHITE}{telem.get('preset')}{RESET}{FG_CYAN}{var_s}{RESET}  "
+            f"{DIM}bri={mods.get('brightness', 1.0)} spd={mods.get('speed', 1.0)} "
+            f"hue={mods.get('hue_shift', 0):+.0f}° sat={mods.get('sat_scale', 1.0)} "
+            f"K={mods.get('kelvin_offset', 0):+.0f} flip={mods.get('flip_vertical', False)} "
+            f"mirror={mods.get('mirror_horizontal', False)}{RESET}"
+        )
+        if telem.get("playlist"):
+            print(
+                f"  Cue    : {FG_CYAN}{telem['playlist']}{RESET} "
+                f"{telem.get('cue_index', 0) + 1}/{telem.get('cue_total', 0)} "
+                f"({telem.get('cue_remaining_sec', 0.0):.1f}s remaining)"
+            )
+    elif dstate:
         alive_s = f"{FG_GREEN}RUNNING{RESET}" if dstate["alive"] else f"{FG_MUTED}stopped{RESET}"
-        print(f"\n{BOLD}Detached Daemon:{RESET} {alive_s} (PID {dstate.get('pid')}, {dstate.get('mode')}:{dstate.get('target')})")
+        pid_txt = f"PID {dstate.get('pid')}, " if dstate.get("pid") else ""
+        print(f"\n{BOLD}Detached Daemon:{RESET} {alive_s} ({pid_txt}{dstate.get('mode')}:{dstate.get('target')})")
 
     agents = deploy.launchagent_status()
     print(f"\n{BOLD}macOS LaunchAgents:{RESET}")
@@ -298,7 +342,19 @@ def cmd_daemon_internal(args):
         engine.start_playlist(args.target, loop_override=not args.once)
     else:
         engine.load_preset(args.target, variant=args.variant, modifiers=mods, transition_sec=0.0)
-    _run_foreground_engine(engine, f"daemon({args.mode}:{args.target})", dry_run=False, dry_seconds=0.0)
+    ipc_server = DaemonIPCServer(
+        engine=engine,
+        sock_path=deploy.resolve_ipc_socket_path(),
+        mode=args.mode,
+        target=args.target,
+        runtime_dir=deploy.get_runtime_dir(),
+    )
+    ipc_server.start()
+    try:
+        _run_foreground_engine(engine, f"daemon({args.mode}:{args.target})", dry_run=False, dry_seconds=0.0)
+    finally:
+        ipc_server.stop()
+        deploy.mark_daemon_stopped(only_if_pid=os.getpid())
 
 
 def cmd_preset(args):
@@ -343,27 +399,94 @@ def cmd_playlist(args):
         entry = save_playlist(args.name, args.description, cues, loop=not args.once)
         print(f"Saved playlist '{args.name}' ({len(cues)} cues): {json.dumps(entry, indent=2)}")
     elif args.action == "add-cue":
-        pls = load_playlists()
+        pls = load_playlists(strict=True)
         if args.name not in pls:
             sys.exit(f"Playlist '{args.name}' not found.")
-        resolve_preset(args.preset, variant_override=args.variant)
+        _base, res_var, saved_mods, _meta = resolve_preset(args.preset, variant_override=args.variant)
+        merged_mods = _mods_from_args(args, base_mods=saved_mods)
         cue = {
             "preset": args.preset,
             "duration_sec": args.duration,
             "transition_sec": args.transition,
-            "modifiers": _mods_from_args(args).to_dict(),
+            "modifiers": merged_mods.to_dict(),
         }
-        if args.variant:
-            cue["variant"] = args.variant
+        if res_var:
+            cue["variant"] = res_var
         pl = pls[args.name]
         cues = list(pl.get("cues", [])) + [cue]
         save_playlist(args.name, pl.get("description", ""), cues, loop=pl.get("loop", True))
         print(f"Added cue #{len(cues)} ({args.preset}) to playlist '{args.name}'.")
 
 
+def cmd_ctl(args):
+    action = args.action
+    payload = {}
+    if action == "status":
+        payload = {"cmd": "status"}
+    elif action == "preset":
+        payload = {"cmd": "preset", "preset": args.preset, "transition_sec": args.transition}
+        if args.variant is not None:
+            payload["variant"] = args.variant
+    elif action == "playlist":
+        payload = {"cmd": "playlist", "playlist": args.playlist}
+        if args.once:
+            payload["loop"] = False
+    elif action == "next-cue":
+        payload = {"cmd": "next_cue"}
+    elif action == "prev-cue":
+        payload = {"cmd": "prev_cue"}
+    elif action == "pause":
+        payload = {"cmd": "pause"}
+    elif action == "resume":
+        payload = {"cmd": "resume"}
+    elif action == "toggle-pause":
+        payload = {"cmd": "toggle_pause"}
+    elif action == "reset":
+        payload = {"cmd": "reset_modifiers"}
+    elif action == "cycle-variant":
+        payload = {"cmd": "cycle_variant", "transition_sec": args.transition}
+    elif action == "tune":
+        mods = {}
+        for field_name in ("brightness", "speed", "hue_shift", "sat_scale", "kelvin_offset", "flip_vertical", "mirror_horizontal"):
+            val = getattr(args, field_name, None)
+            if val is not None:
+                mods[field_name] = val
+        if not mods:
+            raise ValueError("Specify at least one modifier flag to tune (e.g. --brightness, --speed, --flip-vertical)")
+        payload = {"cmd": "modifiers", "modifiers": mods}
+    else:
+        raise ValueError(f"Unknown ctl action '{action}'")
+
+    resp = send_daemon_command(payload)
+    if not resp.get("ok"):
+        err_msg = resp.get("error") or "Daemon command rejected"
+        sys.stderr.write(f"Error: {err_msg}\n")
+        sys.exit(1)
+
+    if getattr(args, "json_out", False):
+        print(json.dumps(resp, indent=2))
+        return
+
+    telem = resp.get("telemetry") or {}
+    if action == "status":
+        var_s = f" [{telem['variant']}]" if telem.get("variant") else ""
+        pl_s = (
+            f" | playlist={telem['playlist']} cue {telem.get('cue_index', 0) + 1}/{telem.get('cue_total', 0)} ({telem.get('cue_remaining_sec', 0.0):.1f}s left)"
+            if telem.get("playlist")
+            else ""
+        )
+        print(
+            f"Daemon PID {telem.get('pid')} [{str(telem.get('connection_state', '')).upper()}] "
+            f"preset={telem.get('preset')}{var_s} paused={telem.get('paused')} "
+            f"fixtures={telem.get('fixtures_count')} pkts={telem.get('packets_sent')}{pl_s}"
+        )
+    else:
+        print(resp.get("message") or "OK")
+
+
 def cmd_deploy(args):
     if args.action == "stop":
-        actions = deploy.stop_conflicting_streamers(unload_agents=True)
+        actions = deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True)
         if args.uninstall_agent:
             _, umsg = deploy.uninstall_launchagent(remove_plist=True)
             actions.append(umsg)
@@ -511,8 +634,47 @@ def build_parser() -> argparse.ArgumentParser:
     pl_add.add_argument("--preset", required=True)
     pl_add.add_argument("--duration", type=float, default=60.0)
     pl_add.add_argument("--transition", type=float, default=6.0)
-    _add_modifier_args(pl_add)
+    _add_modifier_args(pl_add, use_none_defaults=True)
     p_pl.set_defaults(func=cmd_playlist)
+
+    # ctl / control (live daemon IPC control)
+    p_ctl = sub.add_parser("ctl", aliases=["control"], help="Inspect or hot-control a running local studio daemon over Unix IPC")
+    ctl_sub = p_ctl.add_subparsers(dest="action", required=True)
+
+    c_stat = ctl_sub.add_parser("status", help="Query live daemon telemetry")
+    c_stat.add_argument("--json", dest="json_out", action="store_true", help="Print raw JSON response")
+
+    c_pre = ctl_sub.add_parser("preset", help="Hot-switch active preset with smooth cross-dissolve")
+    c_pre.add_argument("preset", help="Preset name (built-in or custom)")
+    c_pre.add_argument("--variant", default=None, help="Optional variant override")
+    c_pre.add_argument("--transition", type=float, default=3.5, help="Crossfade seconds (default: 3.5)")
+    c_pre.add_argument("--json", dest="json_out", action="store_true")
+
+    c_pl = ctl_sub.add_parser("playlist", help="Start a multi-cue playlist on the running daemon")
+    c_pl.add_argument("playlist", help="Playlist name")
+    c_pl.add_argument("--once", action="store_true", help="Play once instead of looping")
+    c_pl.add_argument("--json", dest="json_out", action="store_true")
+
+    for simple_cmd, simple_help in (
+        ("next-cue", "Advance to the next cue in the active playlist"),
+        ("prev-cue", "Rewind to the previous cue in the active playlist"),
+        ("pause", "Pause live frame rendering (freeze current frame)"),
+        ("resume", "Resume live frame rendering"),
+        ("toggle-pause", "Toggle paused state"),
+        ("reset", "Reset all live modifiers to defaults"),
+    ):
+        cp = ctl_sub.add_parser(simple_cmd, help=simple_help)
+        cp.add_argument("--json", dest="json_out", action="store_true")
+
+    c_var = ctl_sub.add_parser("cycle-variant", help="Cycle variant of active multi-variant preset")
+    c_var.add_argument("--transition", type=float, default=2.5, help="Crossfade seconds (default: 2.5)")
+    c_var.add_argument("--json", dest="json_out", action="store_true")
+
+    c_tune = ctl_sub.add_parser("tune", help="Hot-update live modifiers on the running daemon")
+    _add_modifier_args(c_tune, use_none_defaults=True, include_variant=False)
+    c_tune.add_argument("--json", dest="json_out", action="store_true")
+
+    p_ctl.set_defaults(func=cmd_ctl)
 
     # deploy
     p_dep = sub.add_parser("deploy", help="Deploy preset/playlist as background daemon or macOS LaunchAgent, or stop")
@@ -558,10 +720,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    if getattr(args, "func", None):
-        args.func(args)
-    else:
-        cmd_tui(args)
+    try:
+        if getattr(args, "func", None):
+            args.func(args)
+        else:
+            cmd_tui(args)
+    except (ValueError, ConfigLoadError, DaemonIPCError) as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

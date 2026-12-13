@@ -309,11 +309,32 @@ def render_dashboard_frame(snap: dict, ui: StudioUIState, cols: int, rows: int) 
 
 
 class InteractiveStudioTUI:
-    def __init__(self, engine: OrchestratorEngine, external_streamers: Optional[List[dict]] = None):
+    def __init__(
+        self,
+        engine: OrchestratorEngine,
+        external_streamers: Optional[List[dict]] = None,
+        runtime_dir: Optional[str] = None,
+    ):
         self.engine = engine
+        self.runtime_dir = runtime_dir
         self.ui = StudioUIState()
         self.ui.external_streamers = external_streamers or []
         self._orig_termios = None
+        self._live_lock = deploy.LiveOwnerLock(kind="studio-tui", runtime_dir=runtime_dir)
+
+    def _sync_live_owner_lock(self):
+        try:
+            self._live_lock.set_live(bool(self.engine.live))
+        except OSError:
+            pass
+
+    def _release_live_for_deploy(self):
+        """Release UDP 56700 ownership cleanly BEFORE a daemon/LaunchAgent spawns."""
+        self.engine.set_live_mode(False)
+        self._sync_live_owner_lock()
+
+    def close_live_lock(self):
+        self._live_lock.release()
 
     def _enter_raw(self):
         fd = sys.stdin.fileno()
@@ -458,24 +479,27 @@ class InteractiveStudioTUI:
         if not choice:
             return
         if choice == "1":
-            stopped = deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True)
+            stopped = deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True, runtime_dir=self.runtime_dir)
             self.ui.external_streamers = []
             ok, msg = self.engine.set_live_mode(True)
+            self._sync_live_owner_lock()
             extra = f" ({'; '.join(stopped)})" if stopped else ""
             self.ui.notice = f"{msg}{extra}" if ok else f"Live takeover error: {msg}"
         elif choice == "2":
-            self.engine.set_live_mode(False)
+            self._release_live_for_deploy()
             ok, msg, _pid = deploy.deploy_background_daemon(
                 mode=mode,
                 target_name=target_name,
                 variant=snap["variant"],
                 modifiers=snap["modifiers"],
                 fps=snap["fps"],
+                exclude_pid=os.getpid(),
+                runtime_dir=self.runtime_dir,
             )
-            self.ui.external_streamers = deploy.scan_running_streamers(exclude_pid=os.getpid())
+            self.ui.external_streamers = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=self.runtime_dir)
             self.ui.notice = msg if ok else f"Deploy failed: {msg}"
         elif choice == "3":
-            self.engine.set_live_mode(False)
+            self._release_live_for_deploy()
             ok, msg = deploy.install_launchagent(
                 mode=mode,
                 target_name=target_name,
@@ -483,36 +507,61 @@ class InteractiveStudioTUI:
                 modifiers=snap["modifiers"],
                 fps=snap["fps"],
                 dry_run=False,
+                exclude_pid=os.getpid(),
+                runtime_dir=self.runtime_dir,
             )
-            self.ui.external_streamers = deploy.scan_running_streamers(exclude_pid=os.getpid())
+            self.ui.external_streamers = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=self.runtime_dir)
             self.ui.notice = msg if ok else f"LaunchAgent failed: {msg}"
         elif choice == "4":
-            actions = deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True)
+            self._release_live_for_deploy()
+            actions = deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True, runtime_dir=self.runtime_dir)
             self.ui.external_streamers = []
             self.ui.notice = "; ".join(actions) if actions else "No external streamers or LaunchAgents running."
         elif choice == "5":
-            self.engine.set_live_mode(False)
+            self._release_live_for_deploy()
             self.ui.notice = "Switched to safe virtual preview mode (zero UDP packets)."
 
     def _launch_wizard(self, track: Optional[str] = None):
         """Temporarily exit raw alternate-screen TUI, run guided wizard, and load result smoothly."""
         from cli import wizard as wizard_mod
 
-        self._leave_raw()
+        was_raw = self._orig_termios is not None
+        if was_raw:
+            self._leave_raw()
         result = None
         try:
-            result = wizard_mod.run_wizard(track=track, skip_lan_probe=not self.engine.live)
+            result = wizard_mod.run_wizard(
+                track=track,
+                skip_lan_probe=not self.engine.live,
+                before_deploy=self._release_live_for_deploy,
+            )
         finally:
-            self._enter_raw()
+            if was_raw:
+                self._enter_raw()
 
-        self.ui.external_streamers = deploy.scan_running_streamers(exclude_pid=os.getpid())
+        self.ui.external_streamers = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=self.runtime_dir)
         if not result:
+            self._sync_live_owner_lock()
             self.ui.notice = "Returned from wizard."
             return
+
+        if result.get("stopped_all"):
+            self._release_live_for_deploy()
+            self.ui.notice = "Stopped all streamers — TUI in safe preview mode."
+            return
+
+        deployed = result.get("deployed")
+        if deployed:
+            # Never re-claim live streaming after handing ownership to daemon/LaunchAgent
+            self._release_live_for_deploy()
+
         if result.get("kind") == "playlist" and result.get("playlist"):
             self.engine.start_playlist(result["playlist"])
             self.ui.tab = "playlists"
-            self.ui.notice = f"Wizard loaded playlist '{result['playlist']}'"
+            if deployed:
+                self.ui.notice = f"Deployed {deployed} for playlist '{result['playlist']}' — TUI in safe preview mode"
+            else:
+                self.ui.notice = f"Wizard loaded playlist '{result['playlist']}'"
         elif result.get("kind") == "preset" and result.get("preset"):
             mods = result.get("modifiers")
             self.engine.load_preset(
@@ -522,7 +571,13 @@ class InteractiveStudioTUI:
                 transition_sec=self.ui.fade_sec,
             )
             self.ui.tab = "presets"
-            self.ui.notice = f"Wizard applied '{result['preset']}' ({self.ui.fade_sec:.1f}s xfade)"
+            if deployed:
+                self.ui.notice = f"Deployed {deployed} for '{result['preset']}' — TUI in safe preview mode"
+            else:
+                self.ui.notice = f"Wizard applied '{result['preset']}' ({self.ui.fade_sec:.1f}s xfade)"
+        elif deployed:
+            self.ui.notice = f"Deployed {deployed} — TUI in safe preview mode"
+        self._sync_live_owner_lock()
 
     def _run_command_bar(self):
         raw = self._prompt_line(":")
@@ -678,6 +733,7 @@ class InteractiveStudioTUI:
 
     def run(self):
         self.engine.start()
+        self._sync_live_owner_lock()
         self._enter_raw()
         try:
             while True:
@@ -696,3 +752,4 @@ class InteractiveStudioTUI:
         finally:
             self._leave_raw()
             self.engine.stop()
+            self._live_lock.release()
