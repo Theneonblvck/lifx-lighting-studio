@@ -20,6 +20,7 @@ Usage:
 import math
 import os
 import sys
+from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lib.lan_engine import (
@@ -83,10 +84,10 @@ class AuroraCurtainRenderer:
         curtain = 0.52 * (ray_a ** 1.7) + 0.30 * (ray_b ** 2.1) + 0.28 * (fold_focus ** 1.4)
         return clamp(curtain, 0.0, 1.0), fold_focus
 
-    def render_hsbk(self, elapsed: float, dt: float) -> list:
+    def render_hsbk(self, elapsed: float, dt: float, sim_dt: Optional[float] = None) -> list:
         t_shared = elapsed * self.speed
-        # Upper corona trails lower curtain slightly in time and shears subtly in space
-        t_alt = max(0.0, t_shared - (1.7 if self.is_top else 0.0))
+        # Upper corona trails lower curtain continuously in time and shears subtly in space
+        t_alt = t_shared - (1.7 if self.is_top else 0.0)
         spatial_shear = 0.065 if self.is_top else 0.0
 
         # Slow geomagnetic substorm breath (incommensurate periods 61s & 23.7s)

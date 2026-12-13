@@ -16,6 +16,7 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 from typing import Optional
 
@@ -48,7 +49,13 @@ from lib.fx_registry import (
     save_custom_preset,
     save_playlist,
 )
-from lib.lan_engine import discover_multizone_fixtures, encode_lifx_header
+from lib.lan_engine import (
+    TransportConfig,
+    discover_multizone_fixtures,
+    encode_lifx_header,
+    resolve_transport,
+    safe_sendto,
+)
 
 
 def _add_modifier_args(parser: argparse.ArgumentParser, use_none_defaults: bool = False):
@@ -71,17 +78,23 @@ def _mods_from_args(args, base_mods: Optional[ModifierSpec] = None) -> ModifierS
     return ModifierSpec.from_dict(d)
 
 
-def _probe_fixture_zones_live(fixtures: list) -> dict:
+def _probe_fixture_zones_live(fixtures: list, transport: Optional[TransportConfig] = None) -> dict:
     """Read live 24-zone HSBK snapshot directly from fixtures via GetExtendedColorZones (511)."""
     if not fixtures:
         return {}
+    cfg = resolve_transport(transport)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(0.6)
     out = {}
     try:
+        if cfg.loopback_only:
+            sock.bind(("127.0.0.1", 0))
         for idx, f in enumerate(fixtures):
+            addr = (f["ip"], int(f.get("port", cfg.port)))
             try:
-                sock.sendto(encode_lifx_header(36, f["serial"], 90 + idx, 511, res_req=True), (f["ip"], 56700))
+                safe_sendto(sock, encode_lifx_header(36, f["serial"], 90 + idx, 511, res_req=True), addr, cfg)
+            except PermissionError:
+                raise
             except OSError:
                 pass
         deadline = time.monotonic() + 0.9
@@ -145,8 +158,10 @@ def cmd_status(args):
     print(f"{BOLD}{FG_AMBER}LIFX Lighting Studio — Live Status{RESET}\n")
 
     if not args.no_lan:
-        fixtures = discover_multizone_fixtures(timeout=2.0)
-        zone_map = _probe_fixture_zones_live(fixtures)
+        cfg = resolve_transport(None)
+        disc_timeout = None if os.environ.get("LIFX_DISCOVERY_TIMEOUT") else 2.0
+        fixtures = discover_multizone_fixtures(timeout=disc_timeout, transport=cfg)
+        zone_map = _probe_fixture_zones_live(fixtures, transport=cfg)
         print(f"{BOLD}LAN Fixtures ({len(fixtures)}):{RESET}")
         if fixtures:
             for f in sorted(fixtures, key=lambda x: 0 if x["role"] == "top" else 1):
@@ -179,7 +194,13 @@ def cmd_status(args):
         print(f"  {label:<40} {st}  {DIM}({pf}){RESET}")
 
 
-def _run_foreground_engine(engine: OrchestratorEngine, label: str, dry_run: bool, dry_seconds: float):
+def _run_foreground_engine(
+    engine: OrchestratorEngine,
+    label: str,
+    dry_run: bool,
+    dry_seconds: float,
+    stop_event: Optional[threading.Event] = None,
+):
     if dry_run:
         dt = 1.0 / engine.fps
         steps = int(round(dry_seconds * engine.fps))
@@ -200,22 +221,50 @@ def _run_foreground_engine(engine: OrchestratorEngine, label: str, dry_run: bool
         print(f"[OK] {label} dry-run verified.", flush=True)
         return
 
-    stop_flag = False
+    local_stop = stop_event if stop_event is not None else threading.Event()
+    prev_sigterm = None
+    prev_sigint = None
+    installed_signals = False
+    if threading.current_thread() is threading.main_thread() and stop_event is None:
+        def _sig(_s, _f):
+            local_stop.set()
 
-    def _sig(_s, _f):
-        nonlocal stop_flag
-        stop_flag = True
-
-    signal.signal(signal.SIGTERM, _sig)
-    signal.signal(signal.SIGINT, _sig)
+        prev_sigterm = signal.signal(signal.SIGTERM, _sig)
+        prev_sigint = signal.signal(signal.SIGINT, _sig)
+        installed_signals = True
 
     engine.start()
-    print(f"[LIVE] {label} — Ctrl+C to stop", flush=True)
+    last_state = None
+
+    def _emit_state(snap: dict):
+        nonlocal last_state
+        st = snap.get("connection_state") or ("live" if snap.get("live_connected") else "waiting")
+        if st == last_state:
+            return
+        if st == "live":
+            fx_summary = ", ".join(
+                f"{f['label']} ({f['role']}) [{f['ip']}:{f.get('port', engine.transport.port)}]"
+                for f in snap.get("fixtures", [])
+            )
+            print(f"[LIVE] {label} -> {fx_summary} — Ctrl+C to stop", flush=True)
+        elif st == "reconnecting":
+            print(f"[RECONNECT] {label}: {snap.get('status_msg', 'reconnecting to LAN fixtures...')}", flush=True)
+        elif st == "waiting":
+            print(f"[WAIT] {label}: {snap.get('status_msg', 'waiting for LAN fixtures...')}", flush=True)
+        else:
+            print(f"[PREVIEW] {label}: {snap.get('status_msg', 'virtual preview mode')}", flush=True)
+        last_state = st
+
+    _emit_state(engine.get_snapshot())
     try:
-        while not stop_flag:
-            time.sleep(0.3)
+        while not local_stop.is_set():
+            _emit_state(engine.get_snapshot())
+            local_stop.wait(0.08)
     finally:
         engine.stop()
+        if installed_signals:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
         print(f"Stopped {label}.", flush=True)
 
 

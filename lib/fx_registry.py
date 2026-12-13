@@ -6,9 +6,8 @@ user-saved modified presets and timed multi-cue playlists behind a single
 thread-safe real-time synthesis & seamless cross-dissolve engine.
 """
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 import json
-import math
 import os
 import socket
 import sys
@@ -29,13 +28,16 @@ if EFFECTS_DIR not in sys.path:
     sys.path.insert(0, EFFECTS_DIR)
 
 from lib.lan_engine import (
+    TransportConfig,
     clamp,
     discover_multizone_fixtures,
-    encode_clear_multizone_effect,
     encode_extended_color_zones_packets,
-    encode_set_light_power,
+    get_virtual_fixtures,
     hsb_to_rgb,
+    resolve_transport,
     rgb_to_hsbk,
+    safe_sendto,
+    send_fixture_prep_packets,
     smootherstep,
     to_lan_hsbk,
     verify_live_readback,
@@ -112,7 +114,7 @@ class ModifierSpec:
 
 
 class SolsticeRendererAdapter:
-    """Adapts SolsticeCompositor (16-bit LAN output) to float HSBK (deg, 0..1, 0..1, K)."""
+    """Adapts SolsticeCompositor directly to float HSBK (deg, 0..1, 0..1, K)."""
 
     def __init__(self, zone_count: int, role: str, fixture_index: int, brightness: float = 1.0, speed: float = 1.0, variant: str = "hearth"):
         pal_key = variant if variant in solstice.PALETTES else "hearth"
@@ -125,13 +127,10 @@ class SolsticeRendererAdapter:
             brightness_scale=brightness,
             speed_scale=speed,
         )
+        self.damper = self.comp.damper
 
-    def render_hsbk(self, elapsed: float, dt: float) -> List[Tuple[float, float, float, float]]:
-        lan_zones = self.comp.render_frame(elapsed, dt=dt)
-        return [
-            ((h / 65535.0) * 360.0, s / 65535.0, b / 65535.0, float(k))
-            for (h, s, b, k) in lan_zones
-        ]
+    def render_hsbk(self, elapsed: float, dt: float, sim_dt: Optional[float] = None) -> List[Tuple[float, float, float, float]]:
+        return self.comp.render_hsbk(elapsed, dt=dt, sim_dt=sim_dt)
 
 
 BUILTIN_PRESETS = {
@@ -142,8 +141,8 @@ BUILTIN_PRESETS = {
         "variants": list(solstice.PALETTES.keys()),
         "default_variant": "hearth",
         "fade_factor": 6.4,
-        "factory": lambda zone_count, role, fixture_index, variant="hearth": SolsticeRendererAdapter(
-            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=1.0, speed=1.0, variant=variant
+        "factory": lambda zone_count, role, fixture_index, variant="hearth", brightness=1.0, speed=1.0: SolsticeRendererAdapter(
+            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=brightness, speed=speed, variant=variant or "hearth"
         ),
     },
     "bioluminescence": {
@@ -153,8 +152,8 @@ BUILTIN_PRESETS = {
         "variants": [],
         "default_variant": None,
         "fade_factor": 5.2,
-        "factory": lambda zone_count, role, fixture_index, variant=None: bioluminescence.BioluminescenceRenderer(
-            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=1.0, speed=1.0
+        "factory": lambda zone_count, role, fixture_index, variant=None, brightness=1.0, speed=1.0: bioluminescence.BioluminescenceRenderer(
+            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=brightness, speed=speed
         ),
     },
     "aurora_curtain": {
@@ -164,8 +163,8 @@ BUILTIN_PRESETS = {
         "variants": [],
         "default_variant": None,
         "fade_factor": 6.0,
-        "factory": lambda zone_count, role, fixture_index, variant=None: aurora_curtain.AuroraCurtainRenderer(
-            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=1.0, speed=1.0
+        "factory": lambda zone_count, role, fixture_index, variant=None, brightness=1.0, speed=1.0: aurora_curtain.AuroraCurtainRenderer(
+            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=brightness, speed=speed
         ),
     },
     "pendulum_loom": {
@@ -175,8 +174,8 @@ BUILTIN_PRESETS = {
         "variants": [],
         "default_variant": None,
         "fade_factor": 5.4,
-        "factory": lambda zone_count, role, fixture_index, variant=None: pendulum_loom.PendulumLoomRenderer(
-            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=1.0, speed=1.0
+        "factory": lambda zone_count, role, fixture_index, variant=None, brightness=1.0, speed=1.0: pendulum_loom.PendulumLoomRenderer(
+            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=brightness, speed=speed
         ),
     },
     "monsoon_glass": {
@@ -186,8 +185,8 @@ BUILTIN_PRESETS = {
         "variants": [],
         "default_variant": None,
         "fade_factor": 5.0,
-        "factory": lambda zone_count, role, fixture_index, variant=None: monsoon_glass.MonsoonGlassRenderer(
-            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=1.0, speed=1.0
+        "factory": lambda zone_count, role, fixture_index, variant=None, brightness=1.0, speed=1.0: monsoon_glass.MonsoonGlassRenderer(
+            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=brightness, speed=speed
         ),
     },
     "stained_prism": {
@@ -197,8 +196,8 @@ BUILTIN_PRESETS = {
         "variants": [],
         "default_variant": None,
         "fade_factor": 6.0,
-        "factory": lambda zone_count, role, fixture_index, variant=None: stained_prism.StainedPrismRenderer(
-            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=1.0, speed=1.0
+        "factory": lambda zone_count, role, fixture_index, variant=None, brightness=1.0, speed=1.0: stained_prism.StainedPrismRenderer(
+            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=brightness, speed=speed
         ),
     },
     "zen_tide": {
@@ -208,8 +207,8 @@ BUILTIN_PRESETS = {
         "variants": [],
         "default_variant": None,
         "fade_factor": 6.6,
-        "factory": lambda zone_count, role, fixture_index, variant=None: zen_tide.ZenTideRenderer(
-            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=1.0, speed=1.0
+        "factory": lambda zone_count, role, fixture_index, variant=None, brightness=1.0, speed=1.0: zen_tide.ZenTideRenderer(
+            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=brightness, speed=speed
         ),
     },
 }
@@ -253,6 +252,7 @@ def save_custom_preset(name: str, base: str, variant: Optional[str], modifiers: 
         raise ValueError(f"'{clean_name}' is a built-in preset name; choose a unique custom name")
     if base not in BUILTIN_PRESETS:
         raise ValueError(f"Unknown base preset '{base}'")
+    _validate_variant_for_meta(base, BUILTIN_PRESETS[base], variant)
     presets = load_custom_presets()
     entry = {
         "base": base,
@@ -274,11 +274,22 @@ def delete_custom_preset(name: str) -> bool:
     return True
 
 
+def _validate_variant_for_meta(preset_name: str, meta: dict, variant: Optional[str]):
+    if variant is None:
+        return
+    valid_variants = meta.get("variants") or []
+    if not valid_variants:
+        raise ValueError(f"Preset '{preset_name}' does not support variants (got '{variant}')")
+    if variant not in valid_variants:
+        raise ValueError(f"Unknown variant '{variant}' for preset '{preset_name}'. Available: {', '.join(valid_variants)}")
+
+
 def resolve_preset(name: str, variant_override: Optional[str] = None, mod_override: Optional[ModifierSpec] = None):
     """Resolve either a built-in or custom preset into (base_key, variant, modifiers, meta)."""
     if name in BUILTIN_PRESETS:
         meta = BUILTIN_PRESETS[name]
-        variant = variant_override or meta["default_variant"]
+        _validate_variant_for_meta(name, meta, variant_override)
+        variant = variant_override if variant_override is not None else meta["default_variant"]
         mods = mod_override.clamped() if mod_override else ModifierSpec()
         return name, variant, mods, {
             "name": name,
@@ -296,7 +307,8 @@ def resolve_preset(name: str, variant_override: Optional[str] = None, mod_overri
         if base not in BUILTIN_PRESETS:
             raise ValueError(f"Custom preset '{name}' references unknown base '{base}'")
         meta = BUILTIN_PRESETS[base]
-        variant = variant_override or c.get("variant") or meta["default_variant"]
+        _validate_variant_for_meta(name, meta, variant_override)
+        variant = variant_override if variant_override is not None else (c.get("variant") or meta["default_variant"])
         mods = mod_override.clamped() if mod_override else ModifierSpec.from_dict(c.get("modifiers"))
         return base, variant, mods, {
             "name": name,
@@ -385,10 +397,7 @@ def cross_dissolve_zones(
 # ---------------------------------------------------------------------------
 
 
-VIRTUAL_FIXTURES = [
-    {"serial": "d073d577e61e", "ip": "10.0.0.179", "local_ip": "10.0.0.86", "interface": "virtual", "label": "LightLines #2 (B)", "zones_count": 24, "role": "bottom"},
-    {"serial": "d073d5780708", "ip": "10.0.0.117", "local_ip": "10.0.0.86", "interface": "virtual", "label": "Neon Indoor2", "zones_count": 24, "role": "top"},
-]
+VIRTUAL_FIXTURES = get_virtual_fixtures()
 
 
 class _SlotState:
@@ -399,55 +408,149 @@ class _SlotState:
         self.modifiers = modifiers.clamped()
         self.fade_factor = BUILTIN_PRESETS[base_key]["fade_factor"]
         self.sim_time = 0.0
-        self.renderers = {}
-        self.rebuild_renderers(fixtures)
+        self.renderers: Dict[str, object] = {}
+        self._renderer_meta: Dict[str, Tuple[int, str]] = {}
+        self.last_raw_zones: Dict[str, List[Tuple[float, float, float, float]]] = {}
+        self.rebuild_renderers(fixtures, force=True)
 
-    def rebuild_renderers(self, fixtures: List[dict]):
+    def _effective_role(self, role: str) -> str:
+        if self.modifiers.flip_vertical and role in ("top", "bottom"):
+            return "bottom" if role == "top" else "top"
+        return role
+
+    def rebuild_renderers(self, fixtures: List[dict], force: bool = False):
         factory = BUILTIN_PRESETS[self.base_key]["factory"]
-        self.renderers = {}
+        new_renderers: Dict[str, object] = {}
+        new_meta: Dict[str, Tuple[int, str]] = {}
+        new_raw: Dict[str, List[Tuple[float, float, float, float]]] = {}
         for idx, f in enumerate(fixtures):
-            role = f["role"]
-            if self.modifiers.flip_vertical and role in ("top", "bottom"):
-                role = "bottom" if role == "top" else "top"
-            self.renderers[f["serial"]] = factory(
-                zone_count=f["zones_count"],
-                role=role,
-                fixture_index=idx,
-                variant=self.variant,
-            )
+            ser = f["serial"]
+            eff_role = self._effective_role(f["role"])
+            zc = int(f["zones_count"])
+            if not force and ser in self.renderers and self._renderer_meta.get(ser) == (zc, eff_role):
+                new_renderers[ser] = self.renderers[ser]
+                new_meta[ser] = (zc, eff_role)
+                if ser in self.last_raw_zones:
+                    new_raw[ser] = self.last_raw_zones[ser]
+            else:
+                new_renderers[ser] = factory(
+                    zone_count=zc,
+                    role=eff_role,
+                    fixture_index=idx,
+                    variant=self.variant,
+                    brightness=1.0,
+                    speed=1.0,
+                )
+                new_meta[ser] = (zc, eff_role)
+        self.renderers = new_renderers
+        self._renderer_meta = new_meta
+        self.last_raw_zones = new_raw
 
-    def render_for(self, serial: str, dt: float) -> List[Tuple[float, float, float, float]]:
+    def render_for(self, serial: str, wall_dt: float, paused: bool = False) -> List[Tuple[float, float, float, float]]:
+        if paused:
+            raw = self.last_raw_zones.get(serial)
+            if raw is None:
+                r = self.renderers[serial]
+                raw = list(r.render_hsbk(self.sim_time, 0.0, sim_dt=0.0))
+                self.last_raw_zones[serial] = raw
+            return self.modifiers.apply_zones(raw)
+
         r = self.renderers[serial]
-        zones = r.render_hsbk(self.sim_time, dt * self.modifiers.speed)
-        return self.modifiers.apply_zones(zones)
+        sim_dt = wall_dt * self.modifiers.speed
+        raw = list(r.render_hsbk(self.sim_time, wall_dt, sim_dt=sim_dt))
+        self.last_raw_zones[serial] = raw
+        return self.modifiers.apply_zones(raw)
+
+
+class _FrozenFrameSlot:
+    """Immutable snapshot of live blended frames for seamless mid-crossfade retargeting."""
+
+    def __init__(
+        self,
+        frames: Dict[str, List[Tuple[float, float, float, float]]],
+        source_slot: Optional[_SlotState],
+    ):
+        self.preset_name = source_slot.preset_name if source_slot else "frozen"
+        self.base_key = source_slot.base_key if source_slot else "solstice"
+        self.variant = source_slot.variant if source_slot else None
+        self.modifiers = source_slot.modifiers.clamped() if source_slot else ModifierSpec()
+        self.fade_factor = source_slot.fade_factor if source_slot else 5.8
+        self.sim_time = source_slot.sim_time if source_slot else 0.0
+        self._frames: Dict[str, List[Tuple[float, float, float, float]]] = {
+            ser: list(zs) for ser, zs in frames.items()
+        }
+        self.renderers: Dict[str, object] = {ser: self for ser in self._frames}
+
+    def rebuild_renderers(self, fixtures: List[dict], force: bool = False):
+        updated: Dict[str, List[Tuple[float, float, float, float]]] = {}
+        for f in fixtures:
+            ser = f["serial"]
+            zc = int(f["zones_count"])
+            prev_zs = self._frames.get(ser)
+            if prev_zs is not None:
+                if len(prev_zs) == zc:
+                    updated[ser] = prev_zs
+                elif prev_zs:
+                    n_prev = len(prev_zs)
+                    updated[ser] = [
+                        prev_zs[min(n_prev - 1, int(round(i * (n_prev - 1) / max(1, zc - 1))))]
+                        for i in range(zc)
+                    ]
+        self._frames = updated
+        self.renderers = {ser: self for ser in self._frames}
+
+    def render_for(self, serial: str, wall_dt: float, paused: bool = False) -> List[Tuple[float, float, float, float]]:
+        return list(self._frames[serial])
 
 
 class OrchestratorEngine:
     """Real-time multi-preset synthesizer, live modifier host, and cue orchestrator.
 
     Supports both:
-      - Live LAN UDP 56700 streaming (`live=True`)
-      - Safe virtual preview mode (`live=False`, zero UDP packets, full live rendering for TUI/tests)
+      - Resilient Live LAN UDP 56700 streaming (`live=True`) with non-blocking
+        background discovery, auto-attach, DHCP/auto-join refresh, async readback,
+        and immediate reconnect on send errors
+      - Safe virtual preview mode (`live=False`, zero UDP packets)
     """
 
-    def __init__(self, fps: float = 20.0, target: str = "all", live: bool = False):
+    def __init__(
+        self,
+        fps: float = 20.0,
+        target: str = "all",
+        live: bool = False,
+        transport: Optional[TransportConfig] = None,
+    ):
         self.fps = clamp(fps, 5.0, 40.0)
         self.target = target
-        self.live = live
+        self.transport = resolve_transport(transport)
+        self.live = bool(live)
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
+        self._discovery_wakeup = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._discovery_thread: Optional[threading.Thread] = None
         self._tx_sock: Optional[socket.socket] = None
         self._seq = 10
 
-        self.fixtures: List[dict] = list(VIRTUAL_FIXTURES)
+        self.fixtures: List[dict] = get_virtual_fixtures(config_path=self.transport.devices_config_path)
         self.live_connected = False
+        self._has_ever_connected = False
+        self.connection_state = "waiting" if self.live else "preview"
+        self.reconnect_count = 0
+        self.send_errors = 0
+        self._consecutive_send_errors = 0
+        self.readback_verified = 0
+        self._needs_readback = False
+        self._connected_at = 0.0
+
         self.paused = False
         self.packets_sent = 0
-        self.last_status_msg = "Preview mode (zero UDP egress)"
+        self.last_status_msg = (
+            "Waiting for LAN fixtures (auto-retrying)..." if self.live else "Preview mode (zero UDP egress)"
+        )
 
         self.active_slot: Optional[_SlotState] = None
-        self.prev_slot: Optional[_SlotState] = None
+        self.prev_slot: Optional[object] = None
         self.xfade_elapsed = 0.0
         self.xfade_duration = 0.0
 
@@ -459,7 +562,7 @@ class OrchestratorEngine:
         self.cue_elapsed = 0.0
         self.cue_duration = 0.0
 
-        # Latest rendered float HSBK frame per fixture serial (for TUI truecolor display)
+        # Latest rendered float HSBK frame per fixture serial (for TUI / seamless retarget)
         self.latest_frames: Dict[str, List[Tuple[float, float, float, float]]] = {}
 
         # Initialize with Solstice (hearth) ready immediately
@@ -467,73 +570,180 @@ class OrchestratorEngine:
 
     # ── Fixture Discovery & Live Switching ───────────────────────────────────
 
+    def _create_tx_socket(self, fixtures: List[dict]) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setblocking(False)
+        if self.transport.loopback_only:
+            try:
+                sock.bind(("127.0.0.1", 0))
+            except OSError:
+                pass
+        else:
+            local_ips = {f["local_ip"] for f in fixtures if f.get("local_ip") and f.get("interface") != "virtual"}
+            if len(local_ips) == 1:
+                try:
+                    sock.bind((next(iter(local_ips)), 0))
+                except OSError:
+                    pass
+        return sock
+
+    def _attach_new_session(self, found: List[dict]) -> bool:
+        """Prepare hardware socket outside lock and attach atomically if still live."""
+        sorted_found = sorted(found, key=lambda x: (0 if x["role"] == "bottom" else 1, x["serial"]))
+        sock = self._create_tx_socket(sorted_found)
+        try:
+            with self._lock:
+                start_seq = self._seq
+            end_seq = send_fixture_prep_packets(
+                sock, sorted_found, seq=start_seq, transport=self.transport, duration_ms=450, rounds=2
+            )
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+
+        with self._lock:
+            if not self.live or self._stop_event.is_set():
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return False
+            self._close_socket()
+            self._tx_sock = sock
+            self._seq = end_seq
+            self.fixtures = sorted_found
+            if self.active_slot:
+                self.active_slot.rebuild_renderers(self.fixtures, force=False)
+            if self.prev_slot:
+                self.prev_slot.rebuild_renderers(self.fixtures, force=False)
+            self.live_connected = True
+            self._has_ever_connected = True
+            self.connection_state = "live"
+            self._consecutive_send_errors = 0
+            self._connected_at = time.monotonic()
+            self._needs_readback = True
+            self.readback_verified = 0
+            self.last_status_msg = f"LIVE on {len(self.fixtures)} fixture(s) @ {self.fps:.0f} Hz"
+            return True
+
+    def _merge_refreshed_fixtures(self, refreshed: List[dict]):
+        """Merge background periodic refresh into live fixtures without stalling or losing state."""
+        if not refreshed:
+            return
+        prep_needed: List[dict] = []
+        with self._lock:
+            if not self.live or not self.live_connected or self._stop_event.is_set():
+                return
+            is_virtual = all(f.get("interface") == "virtual" for f in self.fixtures)
+            known = {} if is_virtual else {f["serial"]: f for f in self.fixtures}
+            for rf in refreshed:
+                ser = rf["serial"]
+                prev = known.get(ser)
+                if prev is None:
+                    prep_needed.append(rf)
+                elif prev["ip"] != rf["ip"] or int(prev.get("port", self.transport.port)) != int(rf.get("port", self.transport.port)):
+                    prep_needed.append(rf)
+                known[ser] = rf
+            self.fixtures = sorted(known.values(), key=lambda x: (0 if x["role"] == "bottom" else 1, x["serial"]))
+            if self.active_slot:
+                self.active_slot.rebuild_renderers(self.fixtures, force=False)
+            if self.prev_slot:
+                self.prev_slot.rebuild_renderers(self.fixtures, force=False)
+            start_seq = self._seq
+
+        if prep_needed:
+            prep_sock = self._create_tx_socket(prep_needed)
+            try:
+                end_seq = send_fixture_prep_packets(
+                    prep_sock, prep_needed, seq=start_seq, transport=self.transport, duration_ms=450, rounds=2
+                )
+                with self._lock:
+                    self._seq = end_seq
+            finally:
+                try:
+                    prep_sock.close()
+                except OSError:
+                    pass
+
     def discover_fixtures(self) -> List[dict]:
-        found = discover_multizone_fixtures(target_filter=self.target, timeout=2.2)
+        found = discover_multizone_fixtures(
+            target_filter=self.target,
+            transport=self.transport,
+            stop_event=self._stop_event,
+        )
         with self._lock:
             if found:
-                self.fixtures = found
-                self.live_connected = True
-                if self.active_slot:
-                    self.active_slot.rebuild_renderers(self.fixtures)
-                if self.prev_slot:
-                    self.prev_slot.rebuild_renderers(self.fixtures)
-                self.last_status_msg = f"Discovered {len(found)} live fixture(s)"
+                if self.live and self.live_connected:
+                    pass  # merged below
+                else:
+                    self.fixtures = sorted(found, key=lambda x: (0 if x["role"] == "bottom" else 1, x["serial"]))
+                    if self.active_slot:
+                        self.active_slot.rebuild_renderers(self.fixtures, force=False)
+                    if self.prev_slot:
+                        self.prev_slot.rebuild_renderers(self.fixtures, force=False)
+                    self.last_status_msg = f"Discovered {len(found)} live fixture(s)"
             else:
-                self.live_connected = False
-                self.last_status_msg = "No LAN fixtures found; keeping virtual fixtures"
+                if not self.live_connected:
+                    self.last_status_msg = "No LAN fixtures found; keeping virtual fixtures"
+        if found and self.live and self.live_connected:
+            self._merge_refreshed_fixtures(found)
         return found
 
-    def set_live_mode(self, enable: bool) -> Tuple[bool, str]:
+    def set_live_mode(self, enable: bool, allow_wait: bool = False) -> Tuple[bool, str]:
         with self._lock:
-            if enable == self.live and (not enable or self._tx_sock is not None):
-                return True, "Already in requested mode"
             if not enable:
                 self.live = False
+                self.live_connected = False
+                self.connection_state = "preview"
+                self._consecutive_send_errors = 0
+                self._needs_readback = False
                 self._close_socket()
                 self.last_status_msg = "Switched to safe virtual preview mode"
+                self._discovery_wakeup.set()
                 return True, self.last_status_msg
 
-        found = self.discover_fixtures()
+            if self.live and self.live_connected and self._tx_sock is not None:
+                return True, "Already in requested mode"
+
+            if allow_wait:
+                self.live = True
+                if not self.live_connected:
+                    self.connection_state = "reconnecting" if self._has_ever_connected else "waiting"
+                    self.last_status_msg = "Waiting for LAN fixtures (auto-retrying)..."
+                self._discovery_wakeup.set()
+                return True, self.last_status_msg
+
+        found = discover_multizone_fixtures(
+            target_filter=self.target,
+            transport=self.transport,
+            stop_event=self._stop_event,
+        )
         if not found:
             with self._lock:
                 self.live = False
+                self.live_connected = False
+                self.connection_state = "preview"
                 self.last_status_msg = "Live takeover failed: no LAN multizone fixtures reachable"
             return False, self.last_status_msg
 
         with self._lock:
-            self._open_socket_and_prep()
             self.live = True
-            self.last_status_msg = f"LIVE on {len(self.fixtures)} fixture(s) @ {self.fps:.0f} Hz"
-            return True, self.last_status_msg
-
-    def _open_socket_and_prep(self):
-        self._close_socket()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.setblocking(False)
-        local_ips = {f["local_ip"] for f in self.fixtures if f.get("local_ip") and f["interface"] != "virtual"}
-        if len(local_ips) == 1:
-            try:
-                sock.bind((next(iter(local_ips)), 0))
-            except OSError:
-                pass
-        for _ in range(2):
-            for f in self.fixtures:
-                try:
-                    sock.sendto(encode_set_light_power(f["serial"], self._seq, on=True, duration_ms=450), (f["ip"], 56700))
-                    self._seq = (self._seq + 1) & 0xFF
-                    sock.sendto(encode_clear_multizone_effect(f["serial"], self._seq), (f["ip"], 56700))
-                    self._seq = (self._seq + 1) & 0xFF
-                except OSError:
-                    pass
-            time.sleep(0.025)
-        self._tx_sock = sock
+        attached = self._attach_new_session(found)
+        self._discovery_wakeup.set()
+        with self._lock:
+            if attached:
+                return True, self.last_status_msg
+            return False, self.last_status_msg
 
     def _close_socket(self):
         if self._tx_sock is not None:
             try:
                 self._tx_sock.close()
-            except Exception:
+            except OSError:
                 pass
             self._tx_sock = None
 
@@ -558,7 +768,13 @@ class OrchestratorEngine:
 
             new_slot = _SlotState(preset_name, base_key, res_variant, res_mods, self.fixtures)
             if self.active_slot is not None and transition_sec > 0.05:
-                self.prev_slot = self.active_slot
+                if self.prev_slot is not None:
+                    # Mid-crossfade (or rapid chained 0-tick retarget): freeze live blended frame
+                    if self.latest_frames:
+                        self.prev_slot = _FrozenFrameSlot(self.latest_frames, self.active_slot)
+                    # Else keep existing prev_slot if no frame has rendered yet
+                else:
+                    self.prev_slot = self.active_slot
                 self.xfade_elapsed = 0.0
                 self.xfade_duration = float(transition_sec)
             else:
@@ -584,7 +800,7 @@ class OrchestratorEngine:
                     d[k] = v
             self.active_slot.modifiers = ModifierSpec.from_dict(d)
             if self.active_slot.modifiers.flip_vertical != prev_flip:
-                self.active_slot.rebuild_renderers(self.fixtures)
+                self.active_slot.rebuild_renderers(self.fixtures, force=False)
 
     def adjust_modifier(self, field_name: str, delta: float):
         with self._lock:
@@ -675,7 +891,7 @@ class OrchestratorEngine:
             self.last_status_msg = "Paused" if self.paused else "Resumed"
             return self.paused
 
-    # ── Frame Stepping & Streaming Thread ────────────────────────────────────
+    # ── Frame Stepping & Streaming Threads ───────────────────────────────────
 
     def step_frame(self, dt: float) -> Dict[str, List[Tuple[float, float, float, float]]]:
         """Advance clocks, synthesize active + crossfade slots, and optionally transmit UDP."""
@@ -702,31 +918,51 @@ class OrchestratorEngine:
                 else 1.0
             )
 
-            frames = {}
+            frames: Dict[str, List[Tuple[float, float, float, float]]] = {}
             for f in self.fixtures:
                 serial = f["serial"]
-                cur_z = self.active_slot.render_for(serial, dt if not self.paused else 0.001)
+                if serial not in self.active_slot.renderers:
+                    continue
+                cur_z = self.active_slot.render_for(serial, dt, paused=self.paused)
                 if self.prev_slot is not None and serial in self.prev_slot.renderers:
-                    prev_z = self.prev_slot.render_for(serial, dt if not self.paused else 0.001)
+                    prev_z = self.prev_slot.render_for(serial, dt, paused=self.paused)
                     blended = cross_dissolve_zones(prev_z, cur_z, xfade_p)
                 else:
                     blended = cur_z
                 frames[serial] = blended
             self.latest_frames = frames
 
-            if self.live and self._tx_sock is not None:
+            if self.live and self.live_connected and self._tx_sock is not None:
                 fade_ms = max(180, int(round((1000.0 / self.fps) * self.active_slot.fade_factor)))
+                trigger_reconnect = False
                 for f in self.fixtures:
                     serial = f["serial"]
+                    if serial not in frames:
+                        continue
                     lan_colors = [to_lan_hsbk(c) for c in frames[serial]]
                     pkts = encode_extended_color_zones_packets(serial, self._seq, lan_colors, duration_ms=fade_ms)
                     self._seq = (self._seq + len(pkts)) & 0xFF
+                    addr = (f["ip"], int(f.get("port", self.transport.port)))
                     for pkt in pkts:
                         try:
-                            self._tx_sock.sendto(pkt, (f["ip"], 56700))
+                            safe_sendto(self._tx_sock, pkt, addr, self.transport)
                             self.packets_sent += 1
+                            self._consecutive_send_errors = 0
+                        except PermissionError:
+                            raise
                         except OSError:
-                            pass
+                            self.send_errors += 1
+                            self._consecutive_send_errors += 1
+                            if self._consecutive_send_errors >= self.transport.reconnect_error_threshold:
+                                trigger_reconnect = True
+                if trigger_reconnect:
+                    self._close_socket()
+                    self.live_connected = False
+                    self.connection_state = "reconnecting"
+                    self.reconnect_count += 1
+                    self._consecutive_send_errors = 0
+                    self.last_status_msg = "Send error threshold reached; reconnecting to LAN fixtures..."
+                    self._discovery_wakeup.set()
             return frames
 
     def get_snapshot(self) -> dict:
@@ -735,6 +971,10 @@ class OrchestratorEngine:
             return {
                 "live": self.live,
                 "live_connected": self.live_connected,
+                "connection_state": self.connection_state,
+                "reconnect_count": self.reconnect_count,
+                "send_errors": self.send_errors,
+                "readback_verified": self.readback_verified,
                 "paused": self.paused,
                 "fps": self.fps,
                 "packets_sent": self.packets_sent,
@@ -750,7 +990,7 @@ class OrchestratorEngine:
                 "cue_total": len(self.playlist_cues),
                 "cue_elapsed": self.cue_elapsed,
                 "cue_duration": self.cue_duration,
-                "fixtures": list(self.fixtures),
+                "fixtures": [dict(f) for f in self.fixtures],
                 "frames": {k: list(v) for k, v in self.latest_frames.items()},
             }
 
@@ -758,50 +998,131 @@ class OrchestratorEngine:
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
-        if self.live:
-            ok, _msg = self.set_live_mode(True)
-            if not ok:
-                self.live = False
+        with self._lock:
+            if self.live and not self.live_connected:
+                self.connection_state = "reconnecting" if self._has_ever_connected else "waiting"
+                self.last_status_msg = "Waiting for LAN fixtures (auto-retrying)..."
+                self._discovery_wakeup.set()
+            elif not self.live:
+                self.connection_state = "preview"
         self._thread = threading.Thread(target=self._loop, name="lifx-orchestrator", daemon=True)
+        self._discovery_thread = threading.Thread(target=self._discovery_loop, name="lifx-discovery", daemon=True)
         self._thread.start()
+        self._discovery_thread.start()
 
     def _loop(self):
         interval = 1.0 / self.fps
         last = time.monotonic()
-        did_readback = False
-        start_t = last
         while not self._stop_event.is_set():
             now = time.monotonic()
             dt = clamp(now - last, 0.005, 0.20)
             last = now
             self.step_frame(dt)
-            if self.live and self._tx_sock is not None and not did_readback and (now - start_t) >= 1.1:
-                did_readback = True
-                try:
-                    ver = verify_live_readback(self._tx_sock, self.fixtures)
-                    if ver:
-                        with self._lock:
-                            self.last_status_msg = f"LIVE verified on {len(ver)}/{len(self.fixtures)} fixture(s)"
-                except Exception:
-                    pass
             rem = interval - (time.monotonic() - now)
             if rem > 0:
                 self._stop_event.wait(rem)
 
+    def _discovery_loop(self):
+        next_refresh = 0.0
+        while not self._stop_event.is_set():
+            self._discovery_wakeup.clear()
+            with self._lock:
+                want_live = self.live
+                connected = self.live_connected
+                needs_readback = self._needs_readback
+                connected_at = self._connected_at
+                fx_copy = [dict(f) for f in self.fixtures] if connected else []
+
+            if not want_live:
+                self._discovery_wakeup.wait(timeout=0.5)
+                continue
+
+            if not connected:
+                found = discover_multizone_fixtures(
+                    target_filter=self.target,
+                    transport=self.transport,
+                    stop_event=self._stop_event,
+                )
+                if self._stop_event.is_set():
+                    break
+                if found:
+                    attached = self._attach_new_session(found)
+                    if attached:
+                        next_refresh = time.monotonic() + self.transport.refresh_interval
+                else:
+                    with self._lock:
+                        if self.live and not self.live_connected:
+                            self.connection_state = "reconnecting" if self._has_ever_connected else "waiting"
+                            self.last_status_msg = "Waiting for LAN fixtures (auto-retrying)..."
+                    self._discovery_wakeup.wait(timeout=self.transport.retry_interval)
+                continue
+
+            # Connected and live: run async readback on a dedicated socket and periodic refresh
+            now = time.monotonic()
+            readback_delay = min(1.0, max(0.2, self.transport.refresh_interval * 0.6))
+            if needs_readback and (now - connected_at) >= readback_delay:
+                try:
+                    ver = verify_live_readback(
+                        None,
+                        fx_copy,
+                        transport=self.transport,
+                        timeout=0.5,
+                        stop_event=self._stop_event,
+                    )
+                except PermissionError:
+                    raise
+                except OSError:
+                    ver = []
+                with self._lock:
+                    self._needs_readback = False
+                    if self.live and self.live_connected:
+                        self.readback_verified = len(ver)
+                        if ver:
+                            self.last_status_msg = f"LIVE verified on {len(ver)}/{len(self.fixtures)} fixture(s)"
+
+            now = time.monotonic()
+            if now >= next_refresh:
+                refreshed = discover_multizone_fixtures(
+                    target_filter=self.target,
+                    transport=self.transport,
+                    stop_event=self._stop_event,
+                )
+                if self._stop_event.is_set():
+                    break
+                if refreshed:
+                    self._merge_refreshed_fixtures(refreshed)
+                next_refresh = time.monotonic() + self.transport.refresh_interval
+                continue
+
+            next_due = next_refresh
+            if needs_readback:
+                rb_due = connected_at + readback_delay
+                if rb_due < next_due:
+                    next_due = rb_due
+            wait_s = max(0.02, min(0.25, next_due - time.monotonic()))
+            self._discovery_wakeup.wait(timeout=wait_s)
+
     def stop(self, settle_ms: int = 1200):
         self._stop_event.set()
+        self._discovery_wakeup.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
+        if self._discovery_thread and self._discovery_thread.is_alive():
+            self._discovery_thread.join(timeout=2.0)
         with self._lock:
-            if self.live and self._tx_sock is not None and self.latest_frames:
+            if self.live and self.live_connected and self._tx_sock is not None and self.latest_frames:
                 for f in self.fixtures:
                     zones = self.latest_frames.get(f["serial"])
                     if zones:
                         lan_colors = [to_lan_hsbk(c) for c in zones]
+                        addr = (f["ip"], int(f.get("port", self.transport.port)))
                         try:
                             for pkt in encode_extended_color_zones_packets(f["serial"], self._seq, lan_colors, duration_ms=settle_ms):
-                                self._tx_sock.sendto(pkt, (f["ip"], 56700))
+                                safe_sendto(self._tx_sock, pkt, addr, self.transport)
                             self._seq = (self._seq + 1) & 0xFF
-                        except Exception:
+                        except PermissionError:
+                            raise
+                        except OSError:
                             pass
             self._close_socket()
+            self.live_connected = False

@@ -20,6 +20,7 @@ Usage:
 import math
 import os
 import sys
+from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lib.lan_engine import (
@@ -41,7 +42,7 @@ class ZenTideRenderer:
         self.speed = clamp(speed, 0.2, 3.0)
         self.damper = ZoneDamper(self.zone_count, tau=0.26)
 
-    def render_hsbk(self, elapsed: float, dt: float) -> list:
+    def render_hsbk(self, elapsed: float, dt: float, sim_dt: Optional[float] = None) -> list:
         t = elapsed * self.speed
 
         # Glacial 96-second horizontal color-temperature seesaw (-1 .. +1)

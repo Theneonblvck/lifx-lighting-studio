@@ -21,6 +21,7 @@ import math
 import os
 import random
 import sys
+from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lib.lan_engine import (
@@ -97,30 +98,31 @@ class BioluminescenceRenderer:
         self.phosphor = [0.06] * self.zone_count
         self.damper = ZoneDamper(self.zone_count, tau=0.16)
 
-    def render_hsbk(self, elapsed: float, dt: float) -> list:
+    def render_hsbk(self, elapsed: float, dt: float, sim_dt: Optional[float] = None) -> list:
         t = elapsed * self.speed
-        dt_eff = dt * self.speed
+        dt_eff = (dt * self.speed) if sim_dt is None else sim_dt
 
-        # Exponential phosphor trail decay (longer lingering glow in the deep trench)
-        decay_tau = 3.2 if self.is_top else 4.1
-        decay = math.exp(-dt_eff / decay_tau)
-        for z in range(self.zone_count):
-            self.phosphor[z] *= decay
-
-        # Deposit swimmer wakes into the phosphor field (soft 1.5s fade-in at startup)
-        entry_gain = smootherstep(clamp(elapsed / 1.5))
-        for sw in self.swimmers:
-            pos, sigma, energy = sw.step(t, dt_eff)
-            dep_rate = 1.45 * dt_eff * energy * entry_gain
+        if dt > 0.0 and dt_eff > 0.0:
+            # Exponential phosphor trail decay (longer lingering glow in the deep trench)
+            decay_tau = 3.2 if self.is_top else 4.1
+            decay = math.exp(-dt_eff / decay_tau)
             for z in range(self.zone_count):
-                dist = abs(z - pos)
-                if dist <= sigma * 3.2:
-                    g = math.exp(-0.5 * (dist / sigma) ** 2)
-                    self.phosphor[z] = clamp(self.phosphor[z] + dep_rate * g, 0.0, 1.0)
+                self.phosphor[z] *= decay
+
+            # Deposit swimmer wakes with smooth asymptotic excitation (no hard clamp corner at 1.0)
+            entry_gain = smootherstep(clamp(elapsed / 1.5))
+            for sw in self.swimmers:
+                pos, sigma, energy = sw.step(t, dt_eff)
+                dep_rate = 1.35 * dt_eff * energy * entry_gain
+                for z in range(self.zone_count):
+                    dist = abs(z - pos)
+                    if dist <= sigma * 3.2:
+                        g = math.exp(-0.5 * (dist / sigma) ** 2)
+                        self.phosphor[z] = 1.0 - (1.0 - self.phosphor[z]) * math.exp(-dep_rate * g)
 
         # Shared cross-strip pelagic echo: slow rising/sinking bioluminescent pulse
-        # visible on both strips with ~1.5s vertical offset
-        t_echo = max(0.0, t - (1.5 if self.is_top else 0.0))
+        # visible on both strips with continuous ~1.5s vertical phase offset from t = 0
+        t_echo = t - (1.5 if self.is_top else 0.0)
         slot_period = 14.3
         coord = t_echo / slot_period
         slot = int(math.floor(coord))
@@ -148,8 +150,8 @@ class BioluminescenceRenderer:
                 if d < 7.5:
                     echo_add = echo_env * math.exp(-0.5 * (d / 2.6) ** 2) * 0.45
 
-            intensity = clamp(ambient + self.phosphor[z] * 0.92 + echo_add, 0.0, 1.0)
-            col = sample_palette(PHOSPHOR_STOPS, smootherstep(intensity))
+            intensity = math.tanh(1.35 * (ambient + self.phosphor[z] * 0.92 + echo_add))
+            col = sample_palette(PHOSPHOR_STOPS, intensity)
             h, s, b, k = col
             if self.is_top:
                 # Upper twilight water shifts very slightly cooler-blue in troughs

@@ -2,33 +2,398 @@
 Zero-dependency native LIFX LAN UDP 56700 MultiZone streaming engine.
 
 Shared runtime for generative multi-layered effects on LIFX Neon / LightLines
-fixtures. Discovers live multizone fixtures across all active IPv4 interfaces,
-clears conflicting firmware MOVE effects, streams atomic SetExtendedColorZones
-(pkt 510) frames with overlapping hardware cross-dissolves, verifies hardware
-state via GetExtendedColorZones (511/512), and settles smoothly on shutdown.
+fixtures. Parses config/devices.yaml via Python stdlib as the single source of
+truth for fixture labels, roles, zone counts, and fallback IPs; discovers live
+multizone fixtures across active IPv4 interfaces or explicit loopback test
+targets; clears conflicting firmware MOVE effects; streams atomic
+SetExtendedColorZones (pkt 510) frames with overlapping hardware cross-dissolves;
+verifies hardware state asynchronously via GetExtendedColorZones (511/512);
+and settles smoothly on shutdown.
 """
 
 import argparse
 import colorsys
+from dataclasses import dataclass
+import ipaddress
 import math
+import os
+import select
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
+from typing import Dict, List, Optional, Tuple
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_DEVICES_CONFIG_PATH = os.path.join(ROOT_DIR, "config", "devices.yaml")
 
 DEFAULT_SOURCE_ID = 0x4C465853  # "LFXS"
+DEFAULT_LIFX_PORT = 56700
 
-FIXTURE_ROLES = {
-    "d073d5780708": "top",     # Neon Indoor2 / LightLines #1 (T)
-    "d073d577e61e": "bottom",  # LightLines #2 (B)
-}
-
-FALLBACK_HINTS = [
-    ("d073d5780708", "10.0.0.117", 24, "Neon Indoor2"),
-    ("d073d577e61e", "10.0.0.179", 24, "LightLines #2 (B)"),
+DEFAULT_DEVICES: List[dict] = [
+    {
+        "label": "LightLines #1 (T)",
+        "mac": "d0:73:d5:78:07:08",
+        "serial": "d073d5780708",
+        "ip": "10.0.0.117",
+        "zones_count": 24,
+        "role": "top",
+    },
+    {
+        "label": "LightLines #2 (B)",
+        "mac": "d0:73:d5:77:e6:1e",
+        "serial": "d073d577e61e",
+        "ip": "10.0.0.179",
+        "zones_count": 24,
+        "role": "bottom",
+    },
 ]
+
+
+# ---------------------------------------------------------------------------
+# Single-Source-of-Truth Device Config Loader (Stdlib YAML Subset)
+# ---------------------------------------------------------------------------
+
+
+def _parse_yaml_scalar(raw: str) -> str:
+    """Parse a YAML scalar preserving '#' inside quotes and stripping trailing comments."""
+    s = raw.strip()
+    if not s:
+        return ""
+    quote = s[0]
+    if quote in ('"', "'"):
+        out = []
+        i = 1
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if quote == '"' and ch == "\\" and i + 1 < n:
+                nxt = s[i + 1]
+                escapes = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}
+                out.append(escapes.get(nxt, nxt))
+                i += 2
+                continue
+            if quote == "'" and ch == "'" and i + 1 < n and s[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            if ch == quote:
+                return "".join(out)
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    # Unquoted scalar: '#' starts an inline comment when at start or preceded by whitespace
+    for idx, ch in enumerate(s):
+        if ch == "#" and (idx == 0 or s[idx - 1].isspace()):
+            return s[:idx].strip()
+    return s.strip()
+
+
+def _normalize_serial(raw_mac: str) -> Optional[str]:
+    """Normalize MAC/serial (':', '-', uppercase, bare 12-hex) into 12 lowercase hex chars."""
+    if not raw_mac:
+        return None
+    cleaned = raw_mac.strip().lower().replace(":", "").replace("-", "").replace(" ", "")
+    if len(cleaned) != 12:
+        return None
+    if not all(c in "0123456789abcdef" for c in cleaned):
+        return None
+    return cleaned
+
+
+def _format_mac(serial: str) -> str:
+    return ":".join(serial[i : i + 2] for i in range(0, 12, 2))
+
+
+def _validate_device_entry(item: dict) -> Optional[dict]:
+    """Validate and normalize a single parsed light entry from devices.yaml."""
+    raw_mac = item.get("mac") or item.get("serial") or ""
+    serial = _normalize_serial(str(raw_mac))
+    if serial is None:
+        return None
+
+    raw_ip = str(item.get("ip", "")).strip()
+    if not raw_ip:
+        return None
+    try:
+        ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return None
+
+    if "zones" in item or "zones_count" in item:
+        raw_zones = str(item.get("zones") if "zones" in item else item.get("zones_count")).strip()
+        if not raw_zones:
+            return None
+        try:
+            zones = int(raw_zones)
+        except ValueError:
+            return None
+        if zones <= 0:
+            return None
+    else:
+        zones = 24
+
+    raw_role = str(item.get("position") or item.get("role") or "peer").strip().lower()
+    role = raw_role if raw_role else "peer"
+
+    raw_label = str(item.get("label") or "").strip()
+    label = raw_label if raw_label else serial
+
+    return {
+        "label": label,
+        "mac": _format_mac(serial),
+        "serial": serial,
+        "ip": raw_ip,
+        "zones_count": zones,
+        "role": role,
+    }
+
+
+def load_device_config(config_path: Optional[str] = None) -> List[dict]:
+    """Parse config/devices.yaml via Python stdlib with safe fallback defaults.
+
+    Resolution order for config_path:
+      1. Explicit `config_path` argument
+      2. `LIFX_DEVICES_CONFIG` environment variable (if non-empty)
+      3. `DEFAULT_DEVICES_CONFIG_PATH` (`config/devices.yaml`)
+
+    Valid entries in a partially malformed file are preserved; falls back to
+    `DEFAULT_DEVICES` only if the file is missing/unreadable or has zero valid lights.
+    """
+    path = config_path if config_path is not None else (os.environ.get("LIFX_DEVICES_CONFIG") or DEFAULT_DEVICES_CONFIG_PATH)
+    if not path or not os.path.isfile(path):
+        return [dict(d) for d in DEFAULT_DEVICES]
+
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return [dict(d) for d in DEFAULT_DEVICES]
+
+    raw_items: List[dict] = []
+    cur_item: Optional[dict] = None
+    in_lights = False
+
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        indent = len(line) - len(line.lstrip(" \t"))
+        if indent == 0:
+            if cur_item is not None:
+                raw_items.append(cur_item)
+                cur_item = None
+            if ":" in stripped:
+                top_key = stripped.split(":", 1)[0].strip().lower()
+                in_lights = top_key == "lights"
+            else:
+                in_lights = False
+            continue
+
+        if not in_lights:
+            continue
+
+        if stripped.startswith("- ") or stripped == "-":
+            if cur_item is not None:
+                raw_items.append(cur_item)
+            cur_item = {}
+            rest = stripped[1:].strip()
+            if rest and not rest.startswith("#") and ":" in rest:
+                k, v = rest.split(":", 1)
+                cur_item[k.strip().lower()] = _parse_yaml_scalar(v)
+        elif cur_item is not None and ":" in stripped:
+            k, v = stripped.split(":", 1)
+            cur_item[k.strip().lower()] = _parse_yaml_scalar(v)
+
+    if cur_item is not None:
+        raw_items.append(cur_item)
+
+    valid_by_serial: Dict[str, dict] = {}
+    order: List[str] = []
+    for item in raw_items:
+        validated = _validate_device_entry(item)
+        if validated is not None:
+            ser = validated["serial"]
+            if ser not in valid_by_serial:
+                order.append(ser)
+            valid_by_serial[ser] = validated
+
+    if not order:
+        return [dict(d) for d in DEFAULT_DEVICES]
+    return [valid_by_serial[ser] for ser in order]
+
+
+def build_fixture_roles(devices: List[dict]) -> Dict[str, str]:
+    return {d["serial"]: d["role"] for d in devices}
+
+
+def build_fallback_hints(devices: List[dict]) -> List[Tuple[str, str, int, str]]:
+    return [(d["serial"], d["ip"], d["zones_count"], d["label"]) for d in devices]
+
+
+def get_virtual_fixtures(
+    devices: Optional[List[dict]] = None,
+    config_path: Optional[str] = None,
+) -> List[dict]:
+    """Build canonical virtual fixture descriptors from device config (bottom-first)."""
+    devs = devices if devices is not None else load_device_config(config_path=config_path)
+    out = [
+        {
+            "serial": d["serial"],
+            "ip": d["ip"],
+            "port": DEFAULT_LIFX_PORT,
+            "local_ip": "127.0.0.1",
+            "interface": "virtual",
+            "label": d["label"],
+            "zones_count": d["zones_count"],
+            "role": d["role"],
+        }
+        for d in devs
+    ]
+    return sorted(out, key=lambda x: (0 if x["role"] == "bottom" else 1, x["serial"]))
+
+
+DEVICE_CONFIG: List[dict] = []
+FIXTURE_ROLES: Dict[str, str] = {}
+FALLBACK_HINTS: List[Tuple[str, str, int, str]] = []
+
+
+def reload_device_config(config_path: Optional[str] = None) -> List[dict]:
+    """Reload module-level DEVICE_CONFIG, FIXTURE_ROLES, and FALLBACK_HINTS."""
+    global DEVICE_CONFIG, FIXTURE_ROLES, FALLBACK_HINTS
+    devices = load_device_config(config_path=config_path)
+    DEVICE_CONFIG = devices
+    FIXTURE_ROLES = build_fixture_roles(devices)
+    FALLBACK_HINTS = build_fallback_hints(devices)
+    return [dict(d) for d in devices]
+
+
+reload_device_config()
+
+
+# ---------------------------------------------------------------------------
+# Transport Configuration & Loopback Safety Guard
+# ---------------------------------------------------------------------------
+
+
+def is_loopback_host(host: str) -> bool:
+    """Strictly validate whether `host` is a loopback IP address via stdlib ipaddress."""
+    try:
+        return ipaddress.ip_address(str(host).strip()).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_targets_env(raw: str, default_port: int) -> List[Tuple[str, int]]:
+    targets: List[Tuple[str, int]] = []
+    for token in raw.split(","):
+        tok = token.strip()
+        if not tok:
+            continue
+        if tok.startswith("[") and "]:" in tok:
+            host_part, port_part = tok[1:].rsplit("]:", 1)
+            targets.append((host_part.strip(), int(port_part.strip())))
+        elif tok.count(":") == 1:
+            host_part, port_part = tok.rsplit(":", 1)
+            targets.append((host_part.strip(), int(port_part.strip())))
+        else:
+            targets.append((tok, default_port))
+    return targets
+
+
+@dataclass
+class TransportConfig:
+    port: int = DEFAULT_LIFX_PORT
+    unicast_targets: Optional[List[Tuple[str, int]]] = None
+    allow_broadcast: bool = True
+    use_fallback_hints: bool = True
+    loopback_only: bool = False
+    devices_config_path: Optional[str] = None
+    discovery_timeout: float = 2.4
+    retry_interval: float = 4.0
+    refresh_interval: float = 60.0
+    reconnect_error_threshold: int = 40
+
+    def __post_init__(self):
+        self.port = int(self.port)
+        self.discovery_timeout = max(0.05, float(self.discovery_timeout))
+        self.retry_interval = max(0.05, float(self.retry_interval))
+        self.refresh_interval = max(0.1, float(self.refresh_interval))
+        self.reconnect_error_threshold = max(1, int(self.reconnect_error_threshold))
+        if self.unicast_targets is not None:
+            self.unicast_targets = [(str(h).strip(), int(p)) for (h, p) in self.unicast_targets]
+        if self.loopback_only:
+            self.allow_broadcast = False
+            self.use_fallback_hints = False
+
+    @classmethod
+    def from_env(cls) -> "TransportConfig":
+        def _env_float(key: str, default: float) -> float:
+            raw = os.environ.get(key, "").strip()
+            if not raw:
+                return default
+            try:
+                return float(raw)
+            except ValueError:
+                return default
+
+        def _env_int(key: str, default: int) -> int:
+            raw = os.environ.get(key, "").strip()
+            if not raw:
+                return default
+            try:
+                return int(raw)
+            except ValueError:
+                return default
+
+        port = _env_int("LIFX_LAN_PORT", DEFAULT_LIFX_PORT)
+        loopback_only = os.environ.get("LIFX_LOOPBACK_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+        raw_targets = os.environ.get("LIFX_DISCOVERY_TARGETS", "").strip()
+        unicast_targets: Optional[List[Tuple[str, int]]] = None
+        allow_broadcast = not loopback_only
+        use_fallback_hints = not loopback_only
+        if raw_targets:
+            unicast_targets = _parse_targets_env(raw_targets, port)
+            allow_broadcast = False
+            use_fallback_hints = False
+
+        devices_cfg = os.environ.get("LIFX_DEVICES_CONFIG", "").strip() or None
+        return cls(
+            port=port,
+            unicast_targets=unicast_targets,
+            allow_broadcast=allow_broadcast,
+            use_fallback_hints=use_fallback_hints,
+            loopback_only=loopback_only,
+            devices_config_path=devices_cfg,
+            discovery_timeout=_env_float("LIFX_DISCOVERY_TIMEOUT", 2.4),
+            retry_interval=_env_float("LIFX_RETRY_INTERVAL", 4.0),
+            refresh_interval=_env_float("LIFX_REFRESH_INTERVAL", 60.0),
+            reconnect_error_threshold=_env_int("LIFX_RECONNECT_ERRORS", 40),
+        )
+
+
+def resolve_transport(transport: Optional[TransportConfig] = None) -> TransportConfig:
+    """Return explicit TransportConfig or construct one from environment variables."""
+    return transport if transport is not None else TransportConfig.from_env()
+
+
+def safe_sendto(
+    sock: socket.socket,
+    data: bytes,
+    addr: Tuple[str, int],
+    transport: Optional[TransportConfig] = None,
+) -> int:
+    """Checked UDP sendto enforcing loopback_only safety before touching the socket."""
+    cfg = resolve_transport(transport)
+    if cfg.loopback_only and not is_loopback_host(addr[0]):
+        raise PermissionError(f"Blocked non-loopback UDP send to {addr} while loopback_only=True")
+    return sock.sendto(data, addr)
 
 
 # ---------------------------------------------------------------------------
@@ -62,26 +427,47 @@ def shortest_hue_delta(h0: float, h1: float) -> float:
 
 def interp_hsbk(c1, c2, t: float, ease: bool = True):
     """Smooth shortest-arc HSBK interpolation (hue_deg, sat_0_1, bri_0_1, kelvin)."""
-    u = smootherstep(t) if ease else clamp(t)
+    u = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    if ease:
+        u = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
     h0, s0, b0, k0 = c1
     h1, s1, b1, k1 = c2
-    dh = shortest_hue_delta(h0, h1)
+    dh = (h1 - h0) % 360.0
+    if dh > 180.0:
+        dh -= 360.0
     hue = (h0 + dh * u) % 360.0
-    sat = clamp(s0 + (s1 - s0) * u)
-    bri = clamp(b0 + (b1 - b0) * u)
-    kelvin = clamp(k0 + (k1 - k0) * u, 1500.0, 9000.0)
+    sat = s0 + (s1 - s0) * u
+    sat = 0.0 if sat < 0.0 else (1.0 if sat > 1.0 else sat)
+    bri = b0 + (b1 - b0) * u
+    bri = 0.0 if bri < 0.0 else (1.0 if bri > 1.0 else bri)
+    kelvin = k0 + (k1 - k0) * u
+    kelvin = 1500.0 if kelvin < 1500.0 else (9000.0 if kelvin > 9000.0 else kelvin)
     return (hue, sat, bri, kelvin)
 
 
 def sample_palette(stops, t: float):
     """Sample a multi-stop HSBK palette with C2-smooth interpolation."""
-    u = clamp(t)
-    scaled = u * (len(stops) - 1)
-    idx = int(math.floor(scaled))
+    u = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    n_last = len(stops) - 1
+    scaled = u * n_last
+    idx = int(scaled)
+    if idx >= n_last:
+        return stops[n_last]
     frac = scaled - idx
-    c1 = stops[min(idx, len(stops) - 1)]
-    c2 = stops[min(idx + 1, len(stops) - 1)]
-    return interp_hsbk(c1, c2, frac, ease=True)
+    u2 = frac * frac * frac * (frac * (frac * 6.0 - 15.0) + 10.0)
+    h0, s0, b0, k0 = stops[idx]
+    h1, s1, b1, k1 = stops[idx + 1]
+    dh = (h1 - h0) % 360.0
+    if dh > 180.0:
+        dh -= 360.0
+    hue = (h0 + dh * u2) % 360.0
+    sat = s0 + (s1 - s0) * u2
+    sat = 0.0 if sat < 0.0 else (1.0 if sat > 1.0 else sat)
+    bri = b0 + (b1 - b0) * u2
+    bri = 0.0 if bri < 0.0 else (1.0 if bri > 1.0 else bri)
+    kelvin = k0 + (k1 - k0) * u2
+    kelvin = 1500.0 if kelvin < 1500.0 else (9000.0 if kelvin > 9000.0 else kelvin)
+    return (hue, sat, bri, kelvin)
 
 
 def hsb_to_rgb(h_deg: float, s: float, b: float):
@@ -130,11 +516,26 @@ class ZoneDamper:
         self.prev = None
 
     def smooth(self, raw_zones: list, dt: float) -> list:
-        if self.prev is None or len(self.prev) != len(raw_zones):
+        prev = self.prev
+        if prev is None or len(prev) != len(raw_zones):
             self.prev = list(raw_zones)
             return list(raw_zones)
-        alpha = 1.0 - math.exp(-max(0.001, dt) / self.tau)
-        out = [interp_hsbk(self.prev[i], raw_zones[i], alpha, ease=False) for i in range(len(raw_zones))]
+        if dt <= 0.0:
+            return list(prev)
+        alpha = 1.0 - math.exp(-(0.001 if dt < 0.001 else dt) / self.tau)
+        out = []
+        for (h0, s0, b0, k0), (h1, s1, b1, k1) in zip(prev, raw_zones):
+            dh = (h1 - h0) % 360.0
+            if dh > 180.0:
+                dh -= 360.0
+            h = (h0 + dh * alpha) % 360.0
+            s = s0 + (s1 - s0) * alpha
+            s = 0.0 if s < 0.0 else (1.0 if s > 1.0 else s)
+            b = b0 + (b1 - b0) * alpha
+            b = 0.0 if b < 0.0 else (1.0 if b > 1.0 else b)
+            k = k0 + (k1 - k0) * alpha
+            k = 1500.0 if k < 1500.0 else (9000.0 if k > 9000.0 else k)
+            out.append((h, s, b, k))
         self.prev = out
         return out
 
@@ -150,12 +551,16 @@ class RGBZoneDamper:
         self.zone_count = zone_count
         self.tau = max(0.02, tau)
         self.prev_rgbk = None
+        self.prev_hsbk = None
 
     def smooth(self, raw_zones: list, dt: float) -> list:
-        cur = [(*hsb_to_rgb(h, s, b), k) for (h, s, b, k) in raw_zones]
-        if self.prev_rgbk is None or len(self.prev_rgbk) != len(cur):
-            self.prev_rgbk = cur
+        if self.prev_rgbk is None or self.prev_hsbk is None or len(self.prev_rgbk) != len(raw_zones):
+            self.prev_rgbk = [(*hsb_to_rgb(h, s, b), k) for (h, s, b, k) in raw_zones]
+            self.prev_hsbk = list(raw_zones)
             return list(raw_zones)
+        if dt <= 0.0:
+            return list(self.prev_hsbk)
+        cur = [(*hsb_to_rgb(h, s, b), k) for (h, s, b, k) in raw_zones]
         alpha = 1.0 - math.exp(-max(0.001, dt) / self.tau)
         nxt = []
         out = []
@@ -167,6 +572,7 @@ class RGBZoneDamper:
             nxt.append((r, g, b, k))
             out.append(rgb_to_hsbk(r, g, b, k))
         self.prev_rgbk = nxt
+        self.prev_hsbk = out
         return out
 
 
@@ -266,92 +672,203 @@ def active_ipv4_interfaces() -> list:
     return ifaces
 
 
-def discover_multizone_fixtures(target_filter: str = "all", timeout: float = 2.4) -> list:
-    ifaces = active_ipv4_interfaces()
-    socks = []
-    for name, ip, bcast in ifaces:
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.setblocking(False)
-            s.bind((ip, 0))
-            socks.append((name, ip, bcast, s))
-        except Exception:
-            pass
-
-    probe = encode_lifx_header(36, "000000000000", 1, 2, tagged=True, res_req=True)
-    for _ in range(3):
-        for _, _, bcast, s in socks:
+def send_fixture_prep_packets(
+    sock: socket.socket,
+    fixtures: list,
+    seq: int = 10,
+    transport: Optional[TransportConfig] = None,
+    duration_ms: int = 450,
+    rounds: int = 2,
+) -> int:
+    """Send SetLightPower(117) ON + SetMultiZoneEffect(508) OFF to given fixtures."""
+    cfg = resolve_transport(transport)
+    for r_idx in range(max(1, rounds)):
+        for f in fixtures:
+            addr = (f["ip"], int(f.get("port", cfg.port)))
             try:
-                s.sendto(probe, (bcast, 56700))
-                s.sendto(probe, ("255.255.255.255", 56700))
-            except Exception:
+                safe_sendto(sock, encode_set_light_power(f["serial"], seq, on=True, duration_ms=duration_ms), addr, cfg)
+                seq = (seq + 1) & 0xFF
+                safe_sendto(sock, encode_clear_multizone_effect(f["serial"], seq), addr, cfg)
+                seq = (seq + 1) & 0xFF
+            except PermissionError:
+                raise
+            except OSError:
                 pass
-            for serial, hint_ip, _, _ in FALLBACK_HINTS:
-                try:
-                    s.sendto(encode_lifx_header(36, serial, 10, 511, res_req=True), (hint_ip, 56700))
-                    s.sendto(encode_lifx_header(36, serial, 11, 23, res_req=True), (hint_ip, 56700))
-                except Exception:
-                    pass
-        time.sleep(0.06)
+        if r_idx + 1 < rounds:
+            time.sleep(0.025)
+    return seq
 
-    found = {}
-    queried = set()
-    deadline = time.monotonic() + timeout
 
-    while time.monotonic() < deadline:
-        for name, local_ip, _, s in socks:
-            while True:
-                try:
-                    data, (sender_ip, _) = s.recvfrom(2048)
-                except Exception:
-                    break
-                if len(data) < 36:
-                    continue
-                _, _, _, target_bytes, _, _, _, _, pkt_type, _ = struct.unpack("<HHI8s6sBBQHH", data[:36])
-                serial = target_bytes[:6].hex()
-                if serial == "000000000000":
-                    continue
-                dev = found.setdefault(
-                    serial,
-                    {
-                        "serial": serial,
-                        "ip": sender_ip,
-                        "local_ip": local_ip,
-                        "interface": name,
-                        "label": serial,
-                        "power": "on",
-                        "zones_count": 0,
-                        "extended_multizone": False,
-                        "role": FIXTURE_ROLES.get(serial, "peer"),
-                    },
+def discover_multizone_fixtures(
+    target_filter: str = "all",
+    timeout: Optional[float] = None,
+    transport: Optional[TransportConfig] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> list:
+    cfg = resolve_transport(transport)
+    eff_timeout = cfg.discovery_timeout if timeout is None else max(0.05, float(timeout))
+
+    if cfg.loopback_only and cfg.unicast_targets:
+        for thost, tport in cfg.unicast_targets:
+            if not is_loopback_host(thost):
+                raise PermissionError(
+                    f"Blocked non-loopback discovery target {(thost, tport)} while loopback_only=True"
                 )
-                dev["ip"] = sender_ip
-                payload = data[36:]
-                if pkt_type == 25 and len(payload) >= 32:
-                    dev["label"] = payload[:32].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-                elif pkt_type in (22, 118) and len(payload) >= 2:
-                    dev["power"] = "on" if struct.unpack("<H", payload[:2])[0] > 0 else "off"
-                elif pkt_type in (503, 506) and len(payload) >= 2:
-                    dev["zones_count"] = max(dev["zones_count"], payload[0])
-                elif pkt_type == 512 and len(payload) >= 5:
-                    dev["zones_count"] = struct.unpack("<H", payload[:2])[0]
-                    dev["extended_multizone"] = True
 
-                if serial not in queried or (dev["zones_count"] <= 1 and pkt_type == 3):
-                    queried.add(serial)
+    devices = load_device_config(config_path=cfg.devices_config_path)
+    roles_by_serial = build_fixture_roles(devices)
+    labels_by_serial = {d["serial"]: d["label"] for d in devices}
+    fallback_hints = build_fallback_hints(devices)
+
+    socks: List[Tuple[str, str, Optional[str], socket.socket]] = []
+    try:
+        if cfg.loopback_only or not cfg.allow_broadcast:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.setblocking(False)
+                bind_host = "127.0.0.1" if cfg.loopback_only else "0.0.0.0"
+                s.bind((bind_host, 0))
+                socks.append(("lo0" if cfg.loopback_only else "unicast", bind_host, None, s))
+            except OSError:
+                pass
+        else:
+            for name, ip, bcast in active_ipv4_interfaces():
+                try:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    s.setblocking(False)
+                    s.bind((ip, 0))
+                    socks.append((name, ip, bcast, s))
+                except OSError:
+                    pass
+
+        if not socks:
+            return []
+
+        deadline = time.monotonic() + eff_timeout
+        wave_gap = min(0.04, eff_timeout / 6.0)
+        probe = encode_lifx_header(36, "000000000000", 1, 2, tagged=True, res_req=True)
+        for wave in range(3):
+            if stop_event is not None and stop_event.is_set():
+                return []
+            for _, _, bcast, s in socks:
+                if cfg.allow_broadcast and bcast:
+                    for dest in ((bcast, cfg.port), ("255.255.255.255", cfg.port)):
+                        try:
+                            safe_sendto(s, probe, dest, cfg)
+                        except PermissionError:
+                            raise
+                        except OSError:
+                            pass
+                if cfg.use_fallback_hints:
+                    for serial, hint_ip, _, _ in fallback_hints:
+                        if cfg.loopback_only and not is_loopback_host(hint_ip):
+                            continue
+                        try:
+                            safe_sendto(s, encode_lifx_header(36, serial, 10, 511, res_req=True), (hint_ip, cfg.port), cfg)
+                            safe_sendto(s, encode_lifx_header(36, serial, 11, 23, res_req=True), (hint_ip, cfg.port), cfg)
+                        except PermissionError:
+                            raise
+                        except OSError:
+                            pass
+                if cfg.unicast_targets:
+                    for thost, tport in cfg.unicast_targets:
+                        try:
+                            safe_sendto(s, probe, (thost, tport), cfg)
+                        except PermissionError:
+                            raise
+                        except OSError:
+                            pass
+            if wave < 2:
+                if stop_event is not None:
+                    if stop_event.wait(wave_gap):
+                        return []
+                else:
+                    time.sleep(wave_gap)
+
+        sock_meta = {s: (name, local_ip) for name, local_ip, _, s in socks}
+        sock_list = [s for _, _, _, s in socks]
+        found: Dict[str, dict] = {}
+        queried = set()
+
+        while time.monotonic() < deadline:
+            if stop_event is not None and stop_event.is_set():
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                readable, _, _ = select.select(sock_list, [], [], min(0.025, rem))
+            except (OSError, ValueError):
+                break
+            for s in readable:
+                name, local_ip = sock_meta[s]
+                while True:
                     try:
-                        s.sendto(encode_lifx_header(36, serial, 2, 23, res_req=True), (sender_ip, 56700))
-                        s.sendto(encode_lifx_header(36, serial, 3, 116, res_req=True), (sender_ip, 56700))
-                        s.sendto(encode_lifx_header(36, serial, 4, 511, res_req=True), (sender_ip, 56700))
-                        s.sendto(encode_lifx_header(38, serial, 5, 502, res_req=True) + struct.pack("<BB", 0, 255), (sender_ip, 56700))
-                    except Exception:
-                        pass
-        time.sleep(0.025)
+                        data, (sender_ip, sender_port) = s.recvfrom(2048)
+                    except OSError:
+                        break
+                    if len(data) < 36:
+                        continue
+                    _, _, _, target_bytes, _, _, _, _, pkt_type, _ = struct.unpack("<HHI8s6sBBQHH", data[:36])
+                    serial = target_bytes[:6].hex()
+                    if serial == "000000000000":
+                        continue
+                    dev = found.setdefault(
+                        serial,
+                        {
+                            "serial": serial,
+                            "ip": sender_ip,
+                            "port": sender_port,
+                            "local_ip": local_ip,
+                            "interface": name,
+                            "label": labels_by_serial.get(serial, serial),
+                            "power": "on",
+                            "zones_count": 0,
+                            "extended_multizone": False,
+                            "role": roles_by_serial.get(serial, "peer"),
+                        },
+                    )
+                    dev["ip"] = sender_ip
+                    dev["port"] = sender_port
+                    payload = data[36:]
+                    if pkt_type == 25 and len(payload) >= 32:
+                        lbl = payload[:32].split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+                        if lbl:
+                            dev["label"] = lbl
+                    elif pkt_type in (22, 118) and len(payload) >= 2:
+                        dev["power"] = "on" if struct.unpack("<H", payload[:2])[0] > 0 else "off"
+                    elif pkt_type in (503, 506) and len(payload) >= 2:
+                        dev["zones_count"] = max(dev["zones_count"], payload[0])
+                    elif pkt_type == 512 and len(payload) >= 5:
+                        dev["zones_count"] = struct.unpack("<H", payload[:2])[0]
+                        dev["extended_multizone"] = True
 
-    for _, _, _, s in socks:
-        s.close()
+                    if serial not in queried or (dev["zones_count"] <= 1 and pkt_type == 3):
+                        queried.add(serial)
+                        dest = (sender_ip, sender_port)
+                        try:
+                            safe_sendto(s, encode_lifx_header(36, serial, 2, 23, res_req=True), dest, cfg)
+                            safe_sendto(s, encode_lifx_header(36, serial, 3, 116, res_req=True), dest, cfg)
+                            safe_sendto(s, encode_lifx_header(36, serial, 4, 511, res_req=True), dest, cfg)
+                            safe_sendto(
+                                s,
+                                encode_lifx_header(38, serial, 5, 502, res_req=True) + struct.pack("<BB", 0, 255),
+                                dest,
+                                cfg,
+                            )
+                        except PermissionError:
+                            raise
+                        except OSError:
+                            pass
+    finally:
+        for _, _, _, s in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
 
     multizone = [d for d in found.values() if d["zones_count"] > 1]
     if not target_filter or target_filter.strip().lower() == "all":
@@ -365,40 +882,88 @@ def discover_multizone_fixtures(target_filter: str = "all", timeout: float = 2.4
             if d["serial"].lower() in tokens
             or d["label"].lower() in tokens
             or d["ip"].lower() in tokens
+            or f"{d['ip']}:{d.get('port', cfg.port)}".lower() in tokens
+            or d["role"].lower() in tokens
         ],
         key=lambda x: (0 if x["role"] == "bottom" else 1, x["serial"]),
     )
 
 
-def verify_live_readback(sock: socket.socket, fixtures: list) -> list:
-    for idx, f in enumerate(fixtures):
-        try:
-            sock.sendto(encode_lifx_header(36, f["serial"], 200 + idx, 511, res_req=True), (f["ip"], 56700))
-        except Exception:
-            pass
+def verify_live_readback(
+    sock: Optional[socket.socket],
+    fixtures: list,
+    transport: Optional[TransportConfig] = None,
+    timeout: float = 0.5,
+    stop_event: Optional[threading.Event] = None,
+) -> list:
+    """Query GetExtendedColorZones (511) and parse StateExtendedColorZones (512).
+
+    When `sock` is None, creates and closes a dedicated UDP socket so readback
+    never contends with a live streaming transmit socket.
+    """
+    if not fixtures:
+        return []
+    cfg = resolve_transport(transport)
+    owns_sock = sock is None
+    if owns_sock:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.setblocking(False)
+        if cfg.loopback_only:
+            s.bind(("127.0.0.1", 0))
+    else:
+        s = sock
+
     verified = []
-    deadline = time.monotonic() + 0.5
-    seen = set()
-    while time.monotonic() < deadline and len(seen) < len(fixtures):
-        try:
-            data, (sender_ip, _) = sock.recvfrom(2048)
-        except Exception:
-            time.sleep(0.015)
-            continue
-        if len(data) >= 49:
-            _, _, _, target_bytes, _, _, _, _, pkt_type, _ = struct.unpack("<HHI8s6sBBQHH", data[:36])
-            serial = target_bytes[:6].hex()
-            if pkt_type == 512 and serial not in seen:
-                seen.add(serial)
-                z_count = struct.unpack("<H", data[36:38])[0]
-                h0, s0, b0, k0 = struct.unpack("<HHHH", data[41:49])
-                h_deg = round((h0 / 65535.0) * 360.0, 1)
-                verified.append((serial, sender_ip, z_count, (h_deg, round(s0 / 65535.0, 3), round(b0 / 65535.0, 3), k0)))
+    try:
+        for idx, f in enumerate(fixtures):
+            addr = (f["ip"], int(f.get("port", cfg.port)))
+            try:
+                safe_sendto(s, encode_lifx_header(36, f["serial"], 200 + idx, 511, res_req=True), addr, cfg)
+            except PermissionError:
+                raise
+            except OSError:
+                pass
+
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        seen = set()
+        while time.monotonic() < deadline and len(seen) < len(fixtures):
+            if stop_event is not None and stop_event.is_set():
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                readable, _, _ = select.select([s], [], [], min(0.025, rem))
+            except (OSError, ValueError):
+                break
+            if not readable:
+                continue
+            while True:
+                try:
+                    data, (sender_ip, _) = s.recvfrom(2048)
+                except OSError:
+                    break
+                if len(data) >= 49:
+                    _, _, _, target_bytes, _, _, _, _, pkt_type, _ = struct.unpack("<HHI8s6sBBQHH", data[:36])
+                    serial = target_bytes[:6].hex()
+                    if pkt_type == 512 and serial not in seen:
+                        seen.add(serial)
+                        z_count = struct.unpack("<H", data[36:38])[0]
+                        h0, s0, b0, k0 = struct.unpack("<HHHH", data[41:49])
+                        h_deg = round((h0 / 65535.0) * 360.0, 1)
+                        verified.append((serial, sender_ip, z_count, (h_deg, round(s0 / 65535.0, 3), round(b0 / 65535.0, 3), k0)))
+    finally:
+        if owns_sock:
+            try:
+                s.close()
+            except OSError:
+                pass
     return verified
 
 
 # ---------------------------------------------------------------------------
-# Generic Effect Harness (Dry-Run + Live Streaming)
+# Generic Effect Harness (Dry-Run + Non-Blocking Live Streaming)
 # ---------------------------------------------------------------------------
 
 
@@ -474,150 +1039,254 @@ def run_live_effect(
     fps: float = 20.0,
     fade_factor: float = 5.8,
     target: str = "all",
+    transport: Optional[TransportConfig] = None,
+    entry_fade_sec: float = 2.2,
+    settle_ms: int = 1500,
+    stop_event: Optional[threading.Event] = None,
 ):
+    cfg = resolve_transport(transport)
     effective_fps = max(5.0, min(40.0, fps))
     frame_interval = 1.0 / effective_fps
     steady_fade_ms = max(180, int(round(frame_interval * 1000.0 * fade_factor)))
 
-    stop_requested = False
+    local_stop = stop_event if stop_event is not None else threading.Event()
+    prev_sigterm = None
+    prev_sigint = None
+    installed_signals = False
+    if threading.current_thread() is threading.main_thread() and stop_event is None:
+        def _handle_signal(_signum, _frame):
+            local_stop.set()
 
-    def _handle_signal(_signum, _frame):
-        nonlocal stop_requested
-        stop_requested = True
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+        prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+        installed_signals = True
 
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
+    try:
+        while not local_stop.is_set():
+            fixtures = discover_multizone_fixtures(target_filter=target, transport=cfg, stop_event=local_stop)
+            if local_stop.is_set():
+                break
+            if not fixtures:
+                print(
+                    f"[WAIT] {name}: no LAN MultiZone fixtures reachable yet; retrying in {cfg.retry_interval:g}s...",
+                    flush=True,
+                )
+                local_stop.wait(cfg.retry_interval)
+                continue
 
-    while not stop_requested:
-        fixtures = discover_multizone_fixtures(target_filter=target)
-        if not fixtures:
-            print(f"[WAIT] {name}: no LAN MultiZone fixtures reachable yet; retrying in 4s...", flush=True)
-            time.sleep(4.0)
-            continue
-
-        tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        tx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        tx_sock.setblocking(False)
-        local_ips = {f["local_ip"] for f in fixtures if f.get("local_ip")}
-        if len(local_ips) == 1:
-            try:
-                tx_sock.bind((next(iter(local_ips)), 0))
-            except OSError:
-                pass
-
-        seq = 10
-        for _ in range(2):
-            for f in fixtures:
+            tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            tx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tx_sock.setblocking(False)
+            local_ips = {f["local_ip"] for f in fixtures if f.get("local_ip") and f.get("interface") != "virtual"}
+            if cfg.loopback_only:
                 try:
-                    tx_sock.sendto(encode_set_light_power(f["serial"], seq, on=True, duration_ms=500), (f["ip"], 56700))
-                    seq = (seq + 1) & 0xFF
-                    tx_sock.sendto(encode_clear_multizone_effect(f["serial"], seq), (f["ip"], 56700))
-                    seq = (seq + 1) & 0xFF
+                    tx_sock.bind(("127.0.0.1", 0))
                 except OSError:
                     pass
-            time.sleep(0.03)
+            elif len(local_ips) == 1:
+                try:
+                    tx_sock.bind((next(iter(local_ips)), 0))
+                except OSError:
+                    pass
 
-        renderers = {
-            f["serial"]: renderer_factory(
-                zone_count=f["zones_count"],
-                role=f["role"],
-                fixture_index=idx,
-                brightness=brightness,
-                speed=speed,
+            seq = send_fixture_prep_packets(tx_sock, fixtures, seq=10, transport=cfg, duration_ms=500, rounds=2)
+
+            state_lock = threading.RLock()
+            renderers = {
+                f["serial"]: renderer_factory(
+                    zone_count=f["zones_count"],
+                    role=f["role"],
+                    fixture_index=idx,
+                    brightness=brightness,
+                    speed=speed,
+                )
+                for idx, f in enumerate(fixtures)
+            }
+            live_fixtures = list(fixtures)
+            packets_sent_ref = [0]
+
+            summary = ", ".join(
+                f"{f['label']} ({f['role']}) [id:{f['serial']} @ {f['ip']}:{f.get('port', cfg.port)} via {f['interface']}, {f['zones_count']}z]"
+                for f in live_fixtures
             )
-            for idx, f in enumerate(fixtures)
-        }
+            print(
+                f"[LIVE] {name} @ {effective_fps:.0f}Hz (fade={steady_fade_ms}ms, bri={brightness:.2f}, speed={speed:.2f}) -> {summary}",
+                flush=True,
+            )
 
-        summary = ", ".join(
-            f"{f['label']} ({f['role']}) [id:{f['serial']} @ {f['ip']} via {f['interface']}, {f['zones_count']}z]"
-            for f in fixtures
-        )
-        print(
-            f"[LIVE] {name} @ {effective_fps:.0f}Hz (fade={steady_fade_ms}ms, bri={brightness:.2f}, speed={speed:.2f}) -> {summary}",
-            flush=True,
-        )
+            start_time = time.monotonic()
+            last_tick = start_time
+            consecutive_errors = 0
+            last_colors: Dict[str, list] = {}
+            session_stop = threading.Event()
 
-        start_time = time.monotonic()
-        last_tick = start_time
-        packets_sent = 0
-        consecutive_errors = 0
-        did_readback = False
-        last_heartbeat = start_time
-        last_colors = {}
+            def _maintenance_worker():
+                readback_delay = min(1.1, max(0.25, cfg.refresh_interval * 0.75))
+                did_readback = False
+                next_refresh = time.monotonic() + cfg.refresh_interval
+                readback_at = time.monotonic() + readback_delay
 
-        try:
-            while not stop_requested:
-                now = time.monotonic()
-                dt = clamp(now - last_tick, 0.005, 0.25)
-                last_tick = now
-                elapsed = now - start_time
-
-                if elapsed < 2.2:
-                    blend = smootherstep(elapsed / 2.2)
-                    fade_ms = int(round(1350.0 * (1.0 - blend) + steady_fade_ms * blend))
-                else:
-                    fade_ms = steady_fade_ms
-
-                for f in fixtures:
-                    serial = f["serial"]
-                    hsbk_zones = renderers[serial].render_hsbk(elapsed, dt)
-                    lan_colors = [to_lan_hsbk(c) for c in hsbk_zones]
-                    last_colors[serial] = lan_colors
-                    pkts = encode_extended_color_zones_packets(serial, seq, lan_colors, duration_ms=fade_ms)
-                    seq = (seq + len(pkts)) & 0xFF
-                    for pkt in pkts:
+                while not session_stop.is_set() and not local_stop.is_set():
+                    now_m = time.monotonic()
+                    if not did_readback and now_m >= readback_at:
+                        did_readback = True
+                        with state_lock:
+                            fx_copy = [dict(f) for f in live_fixtures]
                         try:
-                            tx_sock.sendto(pkt, (f["ip"], 56700))
-                            packets_sent += 1
-                            consecutive_errors = 0
+                            for serial, ip, zc, z0 in verify_live_readback(
+                                None, fx_copy, transport=cfg, timeout=0.5, stop_event=session_stop
+                            ):
+                                print(
+                                    f"[VERIFIED] id:{serial} ({ip}) {zc}z active -> z0(h={z0[0]}°, s={z0[1]}, b={z0[2]}, {z0[3]}K)",
+                                    flush=True,
+                                )
+                        except PermissionError:
+                            raise
                         except OSError:
-                            consecutive_errors += 1
+                            pass
 
-                if consecutive_errors >= 40:
-                    print("[RECONNECT] Network route interrupted; re-discovering LAN fixtures...", flush=True)
-                    break
-
-                if not did_readback and elapsed >= 1.2:
-                    did_readback = True
-                    for serial, ip, zc, z0 in verify_live_readback(tx_sock, fixtures):
-                        print(
-                            f"[VERIFIED] id:{serial} ({ip}) {zc}z active -> z0(h={z0[0]}°, s={z0[1]}, b={z0[2]}, {z0[3]}K)",
-                            flush=True,
+                    now_m = time.monotonic()
+                    if now_m >= next_refresh:
+                        refreshed = discover_multizone_fixtures(
+                            target_filter=target,
+                            transport=cfg,
+                            stop_event=session_stop,
                         )
+                        if session_stop.is_set() or local_stop.is_set():
+                            break
+                        if refreshed:
+                            prep_needed = []
+                            with state_lock:
+                                known = {f["serial"]: f for f in live_fixtures}
+                                for rf in refreshed:
+                                    ser = rf["serial"]
+                                    prev = known.get(ser)
+                                    if prev is None:
+                                        renderers[ser] = renderer_factory(
+                                            zone_count=rf["zones_count"],
+                                            role=rf["role"],
+                                            fixture_index=len(known),
+                                            brightness=brightness,
+                                            speed=speed,
+                                        )
+                                        prep_needed.append(rf)
+                                        print(
+                                            f"[AUTO-JOIN] Added {rf['label']} [id:{ser} @ {rf['ip']}:{rf.get('port', cfg.port)}]",
+                                            flush=True,
+                                        )
+                                    else:
+                                        if prev["ip"] != rf["ip"] or prev.get("port", cfg.port) != rf.get("port", cfg.port):
+                                            prep_needed.append(rf)
+                                        if prev["zones_count"] != rf["zones_count"] or prev["role"] != rf["role"]:
+                                            renderers[ser] = renderer_factory(
+                                                zone_count=rf["zones_count"],
+                                                role=rf["role"],
+                                                fixture_index=len(known),
+                                                brightness=brightness,
+                                                speed=speed,
+                                            )
+                                    known[ser] = rf
+                                live_fixtures[:] = sorted(
+                                    known.values(), key=lambda x: (0 if x["role"] == "bottom" else 1, x["serial"])
+                                )
+                                fx_count = len(live_fixtures)
+                                pkts_count = packets_sent_ref[0]
 
-                if now - last_heartbeat >= 60.0:
-                    refreshed = discover_multizone_fixtures(target_filter=target, timeout=1.2)
-                    known = {f["serial"]: f for f in fixtures}
-                    for rf in refreshed:
-                        if rf["serial"] not in known:
-                            renderers[rf["serial"]] = renderer_factory(
-                                zone_count=rf["zones_count"],
-                                role=rf["role"],
-                                fixture_index=len(known),
-                                brightness=brightness,
-                                speed=speed,
+                            if prep_needed:
+                                prep_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                                try:
+                                    prep_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                                    if cfg.loopback_only:
+                                        prep_sock.bind(("127.0.0.1", 0))
+                                    send_fixture_prep_packets(prep_sock, prep_needed, seq=30, transport=cfg, duration_ms=450, rounds=2)
+                                finally:
+                                    try:
+                                        prep_sock.close()
+                                    except OSError:
+                                        pass
+
+                            hz = pkts_count / max(0.001, (time.monotonic() - start_time) * max(1, fx_count))
+                            print(
+                                f"[HEARTBEAT] {name}: {fx_count} fixtures live ({pkts_count} pkts, ~{hz:.1f} Hz/fixture)",
+                                flush=True,
                             )
-                            print(f"[AUTO-JOIN] Added {rf['label']} [id:{rf['serial']} @ {rf['ip']}]", flush=True)
-                        known[rf["serial"]] = rf
-                    fixtures = sorted(known.values(), key=lambda x: (0 if x["role"] == "bottom" else 1, x["serial"]))
-                    hz = packets_sent / max(0.001, (now - start_time) * max(1, len(fixtures)))
-                    print(f"[HEARTBEAT] {name}: {len(fixtures)} fixtures live ({packets_sent} pkts, ~{hz:.1f} Hz/fixture)", flush=True)
-                    last_heartbeat = now
+                        next_refresh = time.monotonic() + cfg.refresh_interval
 
-                sleep_for = frame_interval - (time.monotonic() - now)
-                if sleep_for > 0:
-                    time.sleep(sleep_for)
-        finally:
-            for f in fixtures:
-                colors = last_colors.get(f["serial"])
-                if colors:
-                    try:
-                        for pkt in encode_extended_color_zones_packets(f["serial"], seq, colors, duration_ms=1500):
-                            tx_sock.sendto(pkt, (f["ip"], 56700))
-                        seq = (seq + 1) & 0xFF
-                    except Exception:
-                        pass
-            tx_sock.close()
+                    next_due = next_refresh if did_readback else min(next_refresh, readback_at)
+                    wait_s = max(0.02, min(0.15, next_due - time.monotonic()))
+                    session_stop.wait(wait_s)
+
+            maint_thread = threading.Thread(target=_maintenance_worker, name=f"lifx-maint-{name}", daemon=True)
+            maint_thread.start()
+
+            try:
+                while not local_stop.is_set():
+                    now = time.monotonic()
+                    dt = clamp(now - last_tick, 0.005, 0.25)
+                    last_tick = now
+                    elapsed = now - start_time
+
+                    if elapsed < entry_fade_sec:
+                        blend = smootherstep(elapsed / max(0.05, entry_fade_sec))
+                        fade_ms = int(round(1350.0 * (1.0 - blend) + steady_fade_ms * blend))
+                    else:
+                        fade_ms = steady_fade_ms
+
+                    with state_lock:
+                        fx_iter = list(live_fixtures)
+                        for f in fx_iter:
+                            serial = f["serial"]
+                            rend = renderers.get(serial)
+                            if rend is None:
+                                continue
+                            hsbk_zones = rend.render_hsbk(elapsed, dt)
+                            lan_colors = [to_lan_hsbk(c) for c in hsbk_zones]
+                            last_colors[serial] = lan_colors
+                            pkts = encode_extended_color_zones_packets(serial, seq, lan_colors, duration_ms=fade_ms)
+                            seq = (seq + len(pkts)) & 0xFF
+                            addr = (f["ip"], int(f.get("port", cfg.port)))
+                            for pkt in pkts:
+                                try:
+                                    safe_sendto(tx_sock, pkt, addr, cfg)
+                                    packets_sent_ref[0] += 1
+                                    consecutive_errors = 0
+                                except PermissionError:
+                                    raise
+                                except OSError:
+                                    consecutive_errors += 1
+
+                    if consecutive_errors >= cfg.reconnect_error_threshold:
+                        print("[RECONNECT] Network route interrupted; re-discovering LAN fixtures...", flush=True)
+                        break
+
+                    sleep_for = frame_interval - (time.monotonic() - now)
+                    if sleep_for > 0:
+                        local_stop.wait(sleep_for)
+            finally:
+                session_stop.set()
+                maint_thread.join(timeout=2.0)
+                with state_lock:
+                    fx_final = list(live_fixtures)
+                for f in fx_final:
+                    colors = last_colors.get(f["serial"])
+                    if colors:
+                        addr = (f["ip"], int(f.get("port", cfg.port)))
+                        try:
+                            for pkt in encode_extended_color_zones_packets(f["serial"], seq, colors, duration_ms=settle_ms):
+                                safe_sendto(tx_sock, pkt, addr, cfg)
+                            seq = (seq + 1) & 0xFF
+                        except PermissionError:
+                            raise
+                        except OSError:
+                            pass
+                try:
+                    tx_sock.close()
+                except OSError:
+                    pass
+    finally:
+        if installed_signals:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
 
     print(f"{name} stopped cleanly.", flush=True)
 

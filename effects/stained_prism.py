@@ -21,6 +21,7 @@ Usage:
 import math
 import os
 import sys
+from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lib.lan_engine import (
@@ -62,7 +63,7 @@ class StainedPrismRenderer:
         b = beam(db, sigma * 1.02) * intensity * 0.90
         return r, g, b
 
-    def render_hsbk(self, elapsed: float, dt: float) -> list:
+    def render_hsbk(self, elapsed: float, dt: float, sim_dt: Optional[float] = None) -> list:
         t = elapsed * self.speed
         # Diagonal parallax: sunlight enters from upper-left and slants toward lower-right
         parallax = -0.09 if self.is_top else 0.09

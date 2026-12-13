@@ -22,6 +22,7 @@ Usage:
 import math
 import os
 import sys
+from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lib.lan_engine import (
@@ -56,7 +57,7 @@ class PendulumLoomRenderer:
         self.speed = clamp(speed, 0.2, 3.0)
         self.damper = RGBZoneDamper(self.zone_count, tau=0.18)
 
-    def render_hsbk(self, elapsed: float, dt: float) -> list:
+    def render_hsbk(self, elapsed: float, dt: float, sim_dt: Optional[float] = None) -> list:
         # Base oscillation period ~16.5s so detuned ratios complete rich phase patterns smoothly
         t = elapsed * self.speed
         base_omega = (2.0 * math.pi) / 16.5

@@ -23,6 +23,7 @@ import math
 import os
 import random
 import sys
+from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lib.lan_engine import (
@@ -53,6 +54,41 @@ BOKEH_STOPS = [
     (36.0, 0.64, 0.48, 2350),   # Warm Streetlamp Amber
     (44.0, 0.44, 0.54, 2650),   # Wet Glass Gold Glint
 ]
+
+
+def blend_bokeh_bridge(base_hsbk, bokeh_hsbk, u_b: float):
+    """C2-continuous saturation-zero neutral bridge from cool glass canopy to warm bokeh.
+
+    `u_b` is the normalized bridge progress in [0.0, 1.0] crossing exact sat=0.0 at pivot=0.42
+    so indigo -> amber never crosses muddy green and exhibits zero RGB/bri/kelvin discontinuity.
+    """
+    u = clamp(u_b, 0.0, 1.0)
+    ch, cs, cb, ck = base_hsbk
+    bh, bs, bb, bk = bokeh_hsbk
+    if u <= 0.0:
+        return (ch, cs, cb, ck)
+
+    pivot = 0.42
+    mid_bri = max(cb, bb * 0.72)
+    end_bri = max(mid_bri, bb)
+    mid_k = 3400.0
+
+    if u <= pivot:
+        f = smootherstep(u / pivot)
+        return (
+            ch,
+            cs * (1.0 - f),
+            cb + (mid_bri - cb) * f,
+            ck + (mid_k - ck) * f,
+        )
+
+    f = smootherstep((u - pivot) / (1.0 - pivot))
+    return (
+        bh,
+        bs * f,
+        mid_bri + (end_bri - mid_bri) * f,
+        mid_k + (bk - mid_k) * f,
+    )
 
 
 class RainBead:
@@ -113,8 +149,8 @@ class MonsoonGlassRenderer:
 
     def _distant_cloud_swell(self, t_shared: float):
         """Rare, silky atmospheric sheet-cloud glow (never a harsh strobe)."""
-        # Wet bottom sill reflects upper sky swell ~0.38s later and softer
-        t_eff = max(0.0, t_shared - (0.0 if self.is_top else 0.38))
+        # Wet bottom sill reflects upper sky swell ~0.38s later continuously from t = 0
+        t_eff = t_shared - (0.0 if self.is_top else 0.38)
         slot_period = 21.5
         coord = t_eff / slot_period
         slot = int(math.floor(coord))
@@ -133,12 +169,13 @@ class MonsoonGlassRenderer:
         sigma = 3.8 + 2.8 * math.sin(math.pi * age)
         return center_z, sigma, gain
 
-    def render_hsbk(self, elapsed: float, dt: float) -> list:
+    def render_hsbk(self, elapsed: float, dt: float, sim_dt: Optional[float] = None) -> list:
         t = elapsed * self.speed
-        dt_eff = dt * self.speed
+        dt_eff = (dt * self.speed) if sim_dt is None else sim_dt
 
-        for b in self.beads:
-            b.step(dt_eff)
+        if dt > 0.0 and dt_eff > 0.0:
+            for b in self.beads:
+                b.step(dt_eff)
 
         cloud = self._distant_cloud_swell(t)
         raw = []
@@ -161,17 +198,9 @@ class MonsoonGlassRenderer:
                 if w > max_bead_w:
                     max_bead_w = w
                     best_bokeh = sample_palette(BOKEH_STOPS, bead.tone)
-            if best_bokeh is not None and max_bead_w > 0.015:
-                u_b = smootherstep(clamp(max_bead_w * 0.92))
-                bh, bs, bb, bk = best_bokeh
-                ch, cs, cb, ck = col
-                # Two-stage bridge: cool indigo desaturates through silver glass into warm streetlamp gold
-                if u_b < 0.42:
-                    f = u_b / 0.42
-                    col = (ch, cs * (1.0 - 0.82 * f), cb + (bb * 0.72 - cb) * f, ck + (3400.0 - ck) * f)
-                else:
-                    f = (u_b - 0.42) / 0.58
-                    col = (bh, 0.12 + (bs - 0.12) * f, max(cb, bb * (0.72 + 0.28 * f)), 3400.0 + (bk - 3400.0) * f)
+            if best_bokeh is not None and max_bead_w > 1e-4:
+                u_b = clamp(max_bead_w * 0.92)
+                col = blend_bokeh_bridge(col, best_bokeh, u_b)
 
             # Layer 3: Soft distant sheet-cloud horizon veil
             if cloud is not None:
