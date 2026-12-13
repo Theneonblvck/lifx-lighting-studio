@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "presets": {
+    "velvet_hearth": {
+      "base": "solstice",
+      "variant": "ember_lounge",
+      "description": "Ultra-dim slow late-night ember hearth (0.72x brightness, 0.7x speed, deeper warmth)",
+      "modifiers": {
+        "brightness": 0.72,
+        "speed": 0.7,
+        "hue_shift": -4.0,
+        "sat_scale": 1.05,
+        "kelvin_offset": -150.0,
+        "flip_vertical": false,
+        "mirror_horizontal": false
+      }
+    },
+    "rose_aurora": {
+      "base": "aurora_curtain",
+      "variant": null,
+      "description": "Warm-shifted rose & amber polar curtain with inverted vertical strata",
+      "modifiers": {
+        "brightness": 0.92,
+        "speed": 0.85,
+        "hue_shift": 62.0,
+        "sat_scale": 0.95,
+        "kelvin_offset": -600.0,
+        "flip_vertical": true,
+        "mirror_horizontal": false
+      }
+    },
+    "lifx_preset-01": {
+      "base": "pendulum_loom",
+      "variant": null,
+      "description": "Polyrhythmic phasing pendulums & hourglass geometry",
+      "modifiers": {
+        "brightness": 1.3,
+        "speed": 0.85,
+        "hue_shift": 0.0,
+        "sat_scale": 1.0,
+        "kelvin_offset": 0.0,
+        "flip_vertical": false,
+        "mirror_horizontal": false
+      }
+    },
+    "loom2": {
+      "base": "pendulum_loom",
+      "variant": null,
+      "description": "Tuned pendulum_loom",
+      "modifiers": {
+        "brightness": 1.0,
+        "speed": 1.0,
+        "hue_shift": 0.0,
+        "sat_scale": 0.28,
+        "kelvin_offset": 0.0,
+        "flip_vertical": false,
+        "mirror_horizontal": false
+      }
+    },
+    "2": {
+      "base": "zen_tide",
+      "variant": null,
+      "description": "Tuned zen_tide",
+      "modifiers": {
+        "brightness": 2.0,
+        "speed": 1.0,
+        "hue_shift": -150.0,
+        "sat_scale": 1.0,
+        "kelvin_offset": 0.0,
+        "flip_vertical": false,
+        "mirror_horizontal": false
+      }
+    }
+  }
+}

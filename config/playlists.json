@@ -1,0 +1,146 @@
+{
+  "version": 1,
+  "playlists": {
+    "late_night_journey": {
+      "description": "Warm hearth melting into stormy rain glass, abyssal bioluminescence, and deep ember wind-down",
+      "loop": true,
+      "cues": [
+        {
+          "preset": "solstice",
+          "variant": "hearth",
+          "duration_sec": 120,
+          "transition_sec": 8,
+          "modifiers": {
+            "brightness": 0.95,
+            "speed": 0.9
+          }
+        },
+        {
+          "preset": "monsoon_glass",
+          "duration_sec": 90,
+          "transition_sec": 8,
+          "modifiers": {
+            "brightness": 0.9,
+            "speed": 0.85
+          }
+        },
+        {
+          "preset": "bioluminescence",
+          "duration_sec": 90,
+          "transition_sec": 8,
+          "modifiers": {
+            "brightness": 0.85,
+            "speed": 0.8
+          }
+        },
+        {
+          "preset": "solstice",
+          "variant": "ember_lounge",
+          "duration_sec": 120,
+          "transition_sec": 10,
+          "modifiers": {
+            "brightness": 0.78,
+            "speed": 0.75
+          }
+        }
+      ]
+    },
+    "architectural_day": {
+      "description": "Minimalist karesansui Kelvin tide -> solar cathedral prism -> sunlit golden hour",
+      "loop": true,
+      "cues": [
+        {
+          "preset": "zen_tide",
+          "duration_sec": 120,
+          "transition_sec": 10,
+          "modifiers": {
+            "brightness": 1.0,
+            "speed": 0.85
+          }
+        },
+        {
+          "preset": "stained_prism",
+          "duration_sec": 90,
+          "transition_sec": 9,
+          "modifiers": {
+            "brightness": 0.95,
+            "speed": 0.9
+          }
+        },
+        {
+          "preset": "solstice",
+          "variant": "golden_hour",
+          "duration_sec": 120,
+          "transition_sec": 10,
+          "modifiers": {
+            "brightness": 1.0,
+            "speed": 0.9
+          }
+        }
+      ]
+    },
+    "showcase_loop": {
+      "description": "Guided tour cycling smoothly across all 7 studio FX presets (25s hold + 5s cross-dissolve)",
+      "loop": true,
+      "cues": [
+        {
+          "preset": "solstice",
+          "variant": "hearth",
+          "duration_sec": 25,
+          "transition_sec": 5
+        },
+        {
+          "preset": "aurora_curtain",
+          "duration_sec": 25,
+          "transition_sec": 5
+        },
+        {
+          "preset": "pendulum_loom",
+          "duration_sec": 25,
+          "transition_sec": 5
+        },
+        {
+          "preset": "monsoon_glass",
+          "duration_sec": 25,
+          "transition_sec": 5
+        },
+        {
+          "preset": "stained_prism",
+          "duration_sec": 25,
+          "transition_sec": 5
+        },
+        {
+          "preset": "bioluminescence",
+          "duration_sec": 25,
+          "transition_sec": 5
+        },
+        {
+          "preset": "zen_tide",
+          "duration_sec": 25,
+          "transition_sec": 5
+        }
+      ]
+    },
+    "custom_show": {
+      "description": "Custom orchestrated show",
+      "loop": true,
+      "cues": [
+        {
+          "preset": "solstice",
+          "duration_sec": 60.0,
+          "transition_sec": 4.0,
+          "modifiers": {
+            "brightness": 1.0,
+            "speed": 1.0,
+            "hue_shift": 0.0,
+            "sat_scale": 1.0,
+            "kelvin_offset": 0.0,
+            "flip_vertical": false,
+            "mirror_horizontal": false
+          },
+          "variant": "hearth"
+        }
+      ]
+    }
+  }
+}

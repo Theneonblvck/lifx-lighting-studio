@@ -1,0 +1,18 @@
+lights:
+  - label: "LightLines #1 (T)"
+    mac: "d0:73:d5:78:07:08"
+    ip: "10.0.0.117"
+    zones: 24
+    position: top
+
+  - label: "LightLines #2 (B)"
+    mac: "d0:73:d5:77:e6:1e"
+    ip: "10.0.0.179"
+    zones: 24
+    position: bottom
+
+audio:
+  device: 5           # BoomAudio — captures system output
+  device_name: "BoomAudio"
+  sample_rate: 44100
+  block_size: 1024
