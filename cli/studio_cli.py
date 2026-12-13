@@ -50,6 +50,7 @@ from lib.fx_registry import (
     save_playlist,
 )
 from lib.lan_engine import (
+    LoopbackPolicyError,
     TransportConfig,
     discover_multizone_fixtures,
     encode_lifx_header,
@@ -93,7 +94,7 @@ def _probe_fixture_zones_live(fixtures: list, transport: Optional[TransportConfi
             addr = (f["ip"], int(f.get("port", cfg.port)))
             try:
                 safe_sendto(sock, encode_lifx_header(36, f["serial"], 90 + idx, 511, res_req=True), addr, cfg)
-            except PermissionError:
+            except LoopbackPolicyError:
                 raise
             except OSError:
                 pass

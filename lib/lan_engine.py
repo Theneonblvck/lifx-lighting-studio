@@ -282,6 +282,10 @@ reload_device_config()
 # ---------------------------------------------------------------------------
 
 
+class LoopbackPolicyError(PermissionError):
+    """Raised when loopback_only=True blocks a non-loopback UDP destination."""
+
+
 def is_loopback_host(host: str) -> bool:
     """Strictly validate whether `host` is a loopback IP address via stdlib ipaddress."""
     try:
@@ -331,6 +335,12 @@ class TransportConfig:
         if self.loopback_only:
             self.allow_broadcast = False
             self.use_fallback_hints = False
+            if self.unicast_targets:
+                for thost, tport in self.unicast_targets:
+                    if not is_loopback_host(thost):
+                        raise LoopbackPolicyError(
+                            f"Blocked non-loopback discovery target {(thost, tport)} while loopback_only=True"
+                        )
 
     @classmethod
     def from_env(cls) -> "TransportConfig":
@@ -392,7 +402,7 @@ def safe_sendto(
     """Checked UDP sendto enforcing loopback_only safety before touching the socket."""
     cfg = resolve_transport(transport)
     if cfg.loopback_only and not is_loopback_host(addr[0]):
-        raise PermissionError(f"Blocked non-loopback UDP send to {addr} while loopback_only=True")
+        raise LoopbackPolicyError(f"Blocked non-loopback UDP send to {addr} while loopback_only=True")
     return sock.sendto(data, addr)
 
 
@@ -679,23 +689,32 @@ def send_fixture_prep_packets(
     transport: Optional[TransportConfig] = None,
     duration_ms: int = 450,
     rounds: int = 2,
+    cancel_event: Optional[threading.Event] = None,
 ) -> int:
     """Send SetLightPower(117) ON + SetMultiZoneEffect(508) OFF to given fixtures."""
     cfg = resolve_transport(transport)
     for r_idx in range(max(1, rounds)):
+        if cancel_event is not None and cancel_event.is_set():
+            break
         for f in fixtures:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             addr = (f["ip"], int(f.get("port", cfg.port)))
             try:
                 safe_sendto(sock, encode_set_light_power(f["serial"], seq, on=True, duration_ms=duration_ms), addr, cfg)
                 seq = (seq + 1) & 0xFF
                 safe_sendto(sock, encode_clear_multizone_effect(f["serial"], seq), addr, cfg)
                 seq = (seq + 1) & 0xFF
-            except PermissionError:
+            except LoopbackPolicyError:
                 raise
             except OSError:
                 pass
         if r_idx + 1 < rounds:
-            time.sleep(0.025)
+            if cancel_event is not None:
+                if cancel_event.wait(0.025):
+                    break
+            else:
+                time.sleep(0.025)
     return seq
 
 
@@ -711,7 +730,7 @@ def discover_multizone_fixtures(
     if cfg.loopback_only and cfg.unicast_targets:
         for thost, tport in cfg.unicast_targets:
             if not is_loopback_host(thost):
-                raise PermissionError(
+                raise LoopbackPolicyError(
                     f"Blocked non-loopback discovery target {(thost, tport)} while loopback_only=True"
                 )
 
@@ -758,7 +777,7 @@ def discover_multizone_fixtures(
                     for dest in ((bcast, cfg.port), ("255.255.255.255", cfg.port)):
                         try:
                             safe_sendto(s, probe, dest, cfg)
-                        except PermissionError:
+                        except LoopbackPolicyError:
                             raise
                         except OSError:
                             pass
@@ -769,7 +788,7 @@ def discover_multizone_fixtures(
                         try:
                             safe_sendto(s, encode_lifx_header(36, serial, 10, 511, res_req=True), (hint_ip, cfg.port), cfg)
                             safe_sendto(s, encode_lifx_header(36, serial, 11, 23, res_req=True), (hint_ip, cfg.port), cfg)
-                        except PermissionError:
+                        except LoopbackPolicyError:
                             raise
                         except OSError:
                             pass
@@ -777,7 +796,7 @@ def discover_multizone_fixtures(
                     for thost, tport in cfg.unicast_targets:
                         try:
                             safe_sendto(s, probe, (thost, tport), cfg)
-                        except PermissionError:
+                        except LoopbackPolicyError:
                             raise
                         except OSError:
                             pass
@@ -859,7 +878,7 @@ def discover_multizone_fixtures(
                                 dest,
                                 cfg,
                             )
-                        except PermissionError:
+                        except LoopbackPolicyError:
                             raise
                         except OSError:
                             pass
@@ -920,7 +939,7 @@ def verify_live_readback(
             addr = (f["ip"], int(f.get("port", cfg.port)))
             try:
                 safe_sendto(s, encode_lifx_header(36, f["serial"], 200 + idx, 511, res_req=True), addr, cfg)
-            except PermissionError:
+            except LoopbackPolicyError:
                 raise
             except OSError:
                 pass
@@ -1063,7 +1082,12 @@ def run_live_effect(
 
     try:
         while not local_stop.is_set():
-            fixtures = discover_multizone_fixtures(target_filter=target, transport=cfg, stop_event=local_stop)
+            try:
+                fixtures = discover_multizone_fixtures(target_filter=target, transport=cfg, stop_event=local_stop)
+            except LoopbackPolicyError:
+                raise
+            except OSError:
+                fixtures = []
             if local_stop.is_set():
                 break
             if not fixtures:
@@ -1089,7 +1113,16 @@ def run_live_effect(
                 except OSError:
                     pass
 
-            seq = send_fixture_prep_packets(tx_sock, fixtures, seq=10, transport=cfg, duration_ms=500, rounds=2)
+            try:
+                seq = send_fixture_prep_packets(
+                    tx_sock, fixtures, seq=10, transport=cfg, duration_ms=500, rounds=2, cancel_event=local_stop
+                )
+            except Exception:
+                try:
+                    tx_sock.close()
+                except OSError:
+                    pass
+                raise
 
             state_lock = threading.RLock()
             renderers = {
@@ -1140,18 +1173,23 @@ def run_live_effect(
                                     f"[VERIFIED] id:{serial} ({ip}) {zc}z active -> z0(h={z0[0]}°, s={z0[1]}, b={z0[2]}, {z0[3]}K)",
                                     flush=True,
                                 )
-                        except PermissionError:
+                        except LoopbackPolicyError:
                             raise
                         except OSError:
                             pass
 
                     now_m = time.monotonic()
                     if now_m >= next_refresh:
-                        refreshed = discover_multizone_fixtures(
-                            target_filter=target,
-                            transport=cfg,
-                            stop_event=session_stop,
-                        )
+                        try:
+                            refreshed = discover_multizone_fixtures(
+                                target_filter=target,
+                                transport=cfg,
+                                stop_event=session_stop,
+                            )
+                        except LoopbackPolicyError:
+                            raise
+                        except OSError:
+                            refreshed = []
                         if session_stop.is_set() or local_stop.is_set():
                             break
                         if refreshed:
@@ -1198,7 +1236,19 @@ def run_live_effect(
                                     prep_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                                     if cfg.loopback_only:
                                         prep_sock.bind(("127.0.0.1", 0))
-                                    send_fixture_prep_packets(prep_sock, prep_needed, seq=30, transport=cfg, duration_ms=450, rounds=2)
+                                    send_fixture_prep_packets(
+                                        prep_sock,
+                                        prep_needed,
+                                        seq=30,
+                                        transport=cfg,
+                                        duration_ms=450,
+                                        rounds=2,
+                                        cancel_event=session_stop,
+                                    )
+                                except LoopbackPolicyError:
+                                    raise
+                                except OSError:
+                                    pass
                                 finally:
                                     try:
                                         prep_sock.close()
@@ -1250,7 +1300,7 @@ def run_live_effect(
                                     safe_sendto(tx_sock, pkt, addr, cfg)
                                     packets_sent_ref[0] += 1
                                     consecutive_errors = 0
-                                except PermissionError:
+                                except LoopbackPolicyError:
                                     raise
                                 except OSError:
                                     consecutive_errors += 1
@@ -1265,24 +1315,26 @@ def run_live_effect(
             finally:
                 session_stop.set()
                 maint_thread.join(timeout=2.0)
-                with state_lock:
-                    fx_final = list(live_fixtures)
-                for f in fx_final:
-                    colors = last_colors.get(f["serial"])
-                    if colors:
-                        addr = (f["ip"], int(f.get("port", cfg.port)))
-                        try:
-                            for pkt in encode_extended_color_zones_packets(f["serial"], seq, colors, duration_ms=settle_ms):
-                                safe_sendto(tx_sock, pkt, addr, cfg)
-                            seq = (seq + 1) & 0xFF
-                        except PermissionError:
-                            raise
-                        except OSError:
-                            pass
                 try:
-                    tx_sock.close()
-                except OSError:
-                    pass
+                    with state_lock:
+                        fx_final = list(live_fixtures)
+                    for f in fx_final:
+                        colors = last_colors.get(f["serial"])
+                        if colors:
+                            addr = (f["ip"], int(f.get("port", cfg.port)))
+                            try:
+                                for pkt in encode_extended_color_zones_packets(f["serial"], seq, colors, duration_ms=settle_ms):
+                                    safe_sendto(tx_sock, pkt, addr, cfg)
+                                seq = (seq + 1) & 0xFF
+                            except LoopbackPolicyError:
+                                raise
+                            except OSError:
+                                pass
+                finally:
+                    try:
+                        tx_sock.close()
+                    except OSError:
+                        pass
     finally:
         if installed_signals:
             signal.signal(signal.SIGTERM, prev_sigterm)

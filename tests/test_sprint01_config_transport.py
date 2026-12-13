@@ -7,6 +7,7 @@ loopback_only=True / LIFX_LOOPBACK_ONLY=1 and zero real-LAN egress.
 """
 
 import ast
+import errno
 import io
 import os
 import signal
@@ -371,8 +372,14 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
         finally:
             sock.close()
 
-        # Non-loopback unicast_targets raises PermissionError with zero packets sent
-        bad_cfg = lan_engine.TransportConfig(loopback_only=True, unicast_targets=[("10.0.0.117", 56700)])
+        # Non-loopback unicast_targets raises LoopbackPolicyError (PermissionError subclass) in __post_init__
+        with self.assertRaises(PermissionError) as ctx:
+            lan_engine.TransportConfig(loopback_only=True, unicast_targets=[("10.0.0.117", 56700)])
+        self.assertIsInstance(ctx.exception, lan_engine.LoopbackPolicyError)
+
+        # Also rejected in discover_multizone_fixtures if mutated post-init (zero packets sent)
+        bad_cfg = lan_engine.TransportConfig(loopback_only=True, unicast_targets=[("127.0.0.1", 56700)])
+        bad_cfg.unicast_targets = [("10.0.0.117", 56700)]
         with self.assertRaises(PermissionError):
             lan_engine.discover_multizone_fixtures(transport=bad_cfg)
 
@@ -393,44 +400,90 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
     def test_net02_multi_fixture_discovery_port_tracking_and_cli_status(self):
         with MockLifxFixture("d073d5780708", label="LightLines #1 (T)", zones_count=24) as top_fx, \
              MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24) as bot_fx:
-            cfg = _loopback_transport([(top_fx.ip, top_fx.port), (bot_fx.ip, bot_fx.port)], discovery_timeout=0.15)
-            found = lan_engine.discover_multizone_fixtures(transport=cfg)
-            self.assertEqual(len(found), 2)
-            # Bottom sorted first
-            self.assertEqual(found[0]["serial"], "d073d577e61e")
-            self.assertEqual(found[0]["role"], "bottom")
-            self.assertEqual(found[0]["port"], bot_fx.port)
-            self.assertEqual(found[1]["serial"], "d073d5780708")
-            self.assertEqual(found[1]["role"], "top")
-            self.assertEqual(found[1]["port"], top_fx.port)
-
-            # _probe_fixture_zones_live respects per-fixture port and safe_sendto
-            zmap = studio_cli._probe_fixture_zones_live(found, transport=cfg)
-            self.assertEqual(set(zmap.keys()), {"d073d577e61e", "d073d5780708"})
-            self.assertEqual(len(zmap["d073d577e61e"]), 24)
-            self.assertEqual(len(zmap["d073d5780708"]), 24)
-
-            # cli/studio_cli.py status subprocess under loopback env
+            # Launch read-only status subprocess concurrently with in-process discovery + zone probe
             env = dict(os.environ)
             env["LIFX_LOOPBACK_ONLY"] = "1"
             env["LIFX_DISCOVERY_TARGETS"] = f"127.0.0.1:{top_fx.port},127.0.0.1:{bot_fx.port}"
             env["LIFX_DISCOVERY_TIMEOUT"] = "0.15"
-            res = subprocess.run(
+            status_proc = subprocess.Popen(
                 [PYTHON, os.path.join(ROOT_DIR, "cli/studio_cli.py"), "status"],
                 cwd=ROOT_DIR,
                 env=env,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=10,
             )
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-            self.assertIn("LAN Fixtures (2)", res.stdout)
-            self.assertIn("d073d5780708", res.stdout)
-            self.assertIn("d073d577e61e", res.stdout)
-            self.assertNotIn("(readback unavailable)", res.stdout)
+            try:
+                cfg = _loopback_transport([(top_fx.ip, top_fx.port), (bot_fx.ip, bot_fx.port)], discovery_timeout=0.15)
+                found = lan_engine.discover_multizone_fixtures(transport=cfg)
+                self.assertEqual(len(found), 2)
+                self.assertEqual(found[0]["serial"], "d073d577e61e")
+                self.assertEqual(found[0]["role"], "bottom")
+                self.assertEqual(found[0]["port"], bot_fx.port)
+                self.assertEqual(found[1]["serial"], "d073d5780708")
+                self.assertEqual(found[1]["role"], "top")
+                self.assertEqual(found[1]["port"], top_fx.port)
+
+                zmap = studio_cli._probe_fixture_zones_live(found, transport=cfg)
+                self.assertEqual(set(zmap.keys()), {"d073d577e61e", "d073d5780708"})
+                self.assertEqual(len(zmap["d073d577e61e"]), 24)
+                self.assertEqual(len(zmap["d073d5780708"]), 24)
+
+                status_out, status_err = status_proc.communicate(timeout=10)
+            finally:
+                if status_proc.poll() is None:
+                    status_proc.kill()
+                    status_proc.wait(timeout=2.0)
+                if status_proc.stdout:
+                    status_proc.stdout.close()
+                if status_proc.stderr:
+                    status_proc.stderr.close()
+
+            self.assertEqual(status_proc.returncode, 0, msg=status_err)
+            self.assertIn("LAN Fixtures (2)", status_out)
+            self.assertIn("d073d5780708", status_out)
+            self.assertIn("d073d577e61e", status_out)
+            self.assertNotIn("(readback unavailable)", status_out)
 
     def test_net03_nonblocking_offline_start_and_set_live_mode_false(self):
-        # Bind an unused port temporarily, close it so offline targets exist
+        # Run basic offline start + in-flight discovery cancellation race concurrently on disjoint ports
+        race_errors = []
+
+        def _check_inflight_race():
+            s_tmp2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s_tmp2.bind(("127.0.0.1", 0))
+            race_port = s_tmp2.getsockname()[1]
+            s_tmp2.close()
+
+            cfg_race = _loopback_transport([("127.0.0.1", race_port)], discovery_timeout=0.35, retry_interval=0.1)
+            eng_race = fx_registry.OrchestratorEngine(fps=20.0, live=True, transport=cfg_race)
+            fx_race = None
+            try:
+                eng_race.start()
+                time.sleep(0.05)
+                fx_race = MockLifxFixture("d073d577e61e", label="Race Bot", zones_count=24, port=race_port).start()
+                fx_race.wait_for(lambda fx: len(fx.packets(2)) >= 1, timeout=0.3)
+                ok_off, _msg = eng_race.set_live_mode(False)
+                t_disabled = time.monotonic()
+                self.assertTrue(ok_off)
+                self.assertEqual(eng_race.get_snapshot()["connection_state"], "preview")
+                time.sleep(0.40)
+                self.assertEqual(fx_race.packets(117, since_ts=t_disabled), [])
+                self.assertEqual(fx_race.packets(508, since_ts=t_disabled), [])
+                self.assertEqual(fx_race.packets(510, since_ts=t_disabled), [])
+                self.assertEqual(fx_race.packets(117), [])
+                self.assertEqual(fx_race.packets(508), [])
+                self.assertEqual(fx_race.packets(510), [])
+            except Exception as exc:
+                race_errors.append(exc)
+            finally:
+                eng_race.stop()
+                if fx_race:
+                    fx_race.stop()
+
+        race_th = threading.Thread(target=_check_inflight_race, daemon=True)
+        race_th.start()
+
         s_tmp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s_tmp.bind(("127.0.0.1", 0))
         unused_port = s_tmp.getsockname()[1]
@@ -449,7 +502,6 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
             self.assertFalse(snap["live_connected"])
             self.assertEqual(snap["connection_state"], "waiting")
 
-            # Disable live mode and verify it stays preview even after a fixture binds on that port
             ok, _msg = eng.set_live_mode(False)
             self.assertTrue(ok)
             snap2 = eng.get_snapshot()
@@ -467,6 +519,9 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
                 self.assertEqual(len(fx.frames_510()), 0)
         finally:
             eng.stop()
+            race_th.join(timeout=3.0)
+        if race_errors:
+            raise race_errors[0]
 
     def test_net04_delayed_boot_auto_attach_wire_packets_and_settle(self):
         # Reserve 2 ephemeral ports, release them, start engine offline, then bind fixtures 0.4s later
@@ -492,8 +547,10 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
             self.assertEqual(eng.get_snapshot()["connection_state"], "waiting")
 
             time.sleep(0.4)
-            top_fx = MockLifxFixture("d073d5780708", label="LightLines #1 (T)", zones_count=24, port=ports[0]).start()
-            bot_fx = MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24, port=ports[1]).start()
+            top_fx = MockLifxFixture("d073d5780708", label="LightLines #1 (T)", zones_count=24, port=ports[0])
+            bot_fx = MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24, port=ports[1])
+            top_fx.start()
+            bot_fx.start()
 
             attached = top_fx.wait_for(lambda _: eng.get_snapshot()["live_connected"], timeout=2.0)
             self.assertTrue(attached, f"Engine failed to auto-attach: {eng.get_snapshot()}")
@@ -614,7 +671,7 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
         env["LIFX_DISCOVERY_TARGETS"] = f"127.0.0.1:{ports[0]},127.0.0.1:{ports[1]}"
         env["LIFX_DISCOVERY_TIMEOUT"] = "0.12"
         env["LIFX_RETRY_INTERVAL"] = "0.08"
-        env["LIFX_REFRESH_INTERVAL"] = "30.0"
+        env["LIFX_REFRESH_INTERVAL"] = "0.35"
 
         proc = subprocess.Popen(
             [
@@ -645,8 +702,10 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
             self.assertNotIn("[LIVE]", first_line)
 
             time.sleep(0.25)
-            top_fx = MockLifxFixture("d073d5780708", label="LightLines #1 (T)", zones_count=24, port=ports[0]).start()
-            bot_fx = MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24, port=ports[1]).start()
+            top_fx = MockLifxFixture("d073d5780708", label="LightLines #1 (T)", zones_count=24, port=ports[0])
+            bot_fx = MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24, port=ports[1])
+            top_fx.start()
+            bot_fx.start()
 
             ok = top_fx.wait_for(lambda _: len(top_fx.frames_510()) >= 4 and len(bot_fx.frames_510()) >= 4, timeout=3.0)
             self.assertTrue(ok, "Daemon subprocess did not attach and stream frames")
@@ -664,6 +723,8 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=2.0)
+            if proc.stdout:
+                proc.stdout.close()
             if top_fx:
                 top_fx.stop()
             if bot_fx:
@@ -878,14 +939,19 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
         if errors:
             raise errors[0]
 
-    def test_net09_immediate_oserror_reconnect_wakeup(self):
-        class _FailingSock:
+    def test_net09_immediate_oserror_and_os_eperm_reconnect_and_safe_teardown(self):
+        class _FailingEpermSock:
+            def __init__(self):
+                self.closed = False
+
             def sendto(self, _data, _addr):
-                raise OSError("network unreachable")
+                raise PermissionError(errno.EPERM, "Operation not permitted")
 
             def close(self):
-                pass
+                self.closed = True
 
+        # Part A: Streaming OS PermissionError(EPERM) triggers reconnect without killing _loop,
+        # AND stop() under OS EPERM still closes _tx_sock and resets live_connected cleanly.
         with MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24) as bot_fx:
             cfg = _loopback_transport(
                 [(bot_fx.ip, bot_fx.port)],
@@ -900,24 +966,71 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
                 self.assertTrue(bot_fx.wait_for(lambda _: eng.get_snapshot()["live_connected"], timeout=2.0))
 
                 t_drop = time.monotonic()
+                failing1 = _FailingEpermSock()
                 with eng._lock:
                     real_sock = eng._tx_sock
-                    eng._tx_sock = _FailingSock()
+                    eng._tx_sock = failing1
                 if real_sock is not None:
                     real_sock.close()
 
-                # Must wake immediately (NOT wait 30s refresh_interval) and recover in < 2.0s
+                # Must keep _loop alive, wake immediately (NOT wait 30s refresh_interval), and recover in < 2.0s
                 reconnected = bot_fx.wait_for(
                     lambda _: eng.get_snapshot()["reconnect_count"] >= 1 and eng.get_snapshot()["live_connected"],
                     timeout=2.0,
                 )
                 recovery_s = time.monotonic() - t_drop
-                self.assertTrue(reconnected, f"Did not recover promptly: {eng.get_snapshot()}")
+                self.assertTrue(reconnected, f"Did not recover promptly from OS EPERM: {eng.get_snapshot()}")
                 self.assertLess(recovery_s, 2.0)
+                self.assertTrue(eng._thread.is_alive())
+                self.assertTrue(eng._discovery_thread.is_alive())
                 self.assertTrue(eng.live)
                 self.assertEqual(eng.get_snapshot()["connection_state"], "live")
+                self.assertTrue(failing1.closed)
+
+                # Verify stop() under OS PermissionError(EPERM) does not crash or leak socket
+                failing_stop = _FailingEpermSock()
+                with eng._lock:
+                    real_sock2 = eng._tx_sock
+                    eng._tx_sock = failing_stop
+                if real_sock2 is not None:
+                    real_sock2.close()
+                eng.stop(settle_ms=900)
+                self.assertTrue(failing_stop.closed)
+                self.assertIsNone(eng._tx_sock)
+                self.assertFalse(eng.live_connected)
             finally:
                 eng.stop()
+
+        # Part B: Transient OS PermissionError(EPERM) during discovery does not kill _discovery_thread
+        with MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24) as bot_fx2:
+            cfg2 = _loopback_transport(
+                [(bot_fx2.ip, bot_fx2.port)],
+                discovery_timeout=0.12,
+                retry_interval=0.08,
+                refresh_interval=30.0,
+            )
+            orig_safe_sendto = lan_engine.safe_sendto
+            eperm_budget = [3]
+
+            def _flaky_sendto(sock, data, addr, transport=None):
+                if eperm_budget[0] > 0:
+                    eperm_budget[0] -= 1
+                    raise PermissionError(errno.EPERM, "Operation not permitted")
+                return orig_safe_sendto(sock, data, addr, transport)
+
+            lan_engine.safe_sendto = _flaky_sendto
+            fx_registry.safe_sendto = _flaky_sendto
+            eng2 = fx_registry.OrchestratorEngine(fps=20.0, live=True, transport=cfg2)
+            try:
+                eng2.start()
+                attached = bot_fx2.wait_for(lambda _: eng2.get_snapshot()["live_connected"], timeout=2.0)
+                self.assertTrue(attached, f"Discovery thread died on transient EPERM: {eng2.get_snapshot()}")
+                self.assertTrue(eng2._discovery_thread.is_alive())
+                self.assertEqual(eng2.get_snapshot()["connection_state"], "live")
+            finally:
+                eng2.stop()
+                lan_engine.safe_sendto = orig_safe_sendto
+                fx_registry.safe_sendto = orig_safe_sendto
 
     def test_net10_fast_shutdown_under_long_timeouts_no_resource_warnings(self):
         s_tmp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

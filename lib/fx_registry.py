@@ -28,6 +28,7 @@ if EFFECTS_DIR not in sys.path:
     sys.path.insert(0, EFFECTS_DIR)
 
 from lib.lan_engine import (
+    LoopbackPolicyError,
     TransportConfig,
     clamp,
     discover_multizone_fixtures,
@@ -525,7 +526,12 @@ class OrchestratorEngine:
         self.transport = resolve_transport(transport)
         self.live = bool(live)
         self._lock = threading.RLock()
+        self._live_io_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._live_cancel_event = threading.Event()
+        if not self.live:
+            self._live_cancel_event.set()
+        self._live_generation = 0
         self._discovery_wakeup = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._discovery_thread: Optional[threading.Thread] = None
@@ -588,86 +594,113 @@ class OrchestratorEngine:
                     pass
         return sock
 
-    def _attach_new_session(self, found: List[dict]) -> bool:
-        """Prepare hardware socket outside lock and attach atomically if still live."""
+    def _attach_new_session(self, found: List[dict], expected_gen: Optional[int] = None) -> bool:
+        """Prepare hardware socket under live_io_lock and attach atomically if still live."""
         sorted_found = sorted(found, key=lambda x: (0 if x["role"] == "bottom" else 1, x["serial"]))
-        sock = self._create_tx_socket(sorted_found)
-        try:
+        with self._live_io_lock:
             with self._lock:
+                if not self.live or self._stop_event.is_set() or self._live_cancel_event.is_set():
+                    return False
+                if expected_gen is not None and self._live_generation != expected_gen:
+                    return False
                 start_seq = self._seq
-            end_seq = send_fixture_prep_packets(
-                sock, sorted_found, seq=start_seq, transport=self.transport, duration_ms=450, rounds=2
-            )
-        except Exception:
-            try:
-                sock.close()
-            except OSError:
-                pass
-            raise
 
-        with self._lock:
-            if not self.live or self._stop_event.is_set():
+            sock = self._create_tx_socket(sorted_found)
+            try:
+                end_seq = send_fixture_prep_packets(
+                    sock,
+                    sorted_found,
+                    seq=start_seq,
+                    transport=self.transport,
+                    duration_ms=450,
+                    rounds=2,
+                    cancel_event=self._live_cancel_event,
+                )
+            except Exception:
                 try:
                     sock.close()
                 except OSError:
                     pass
-                return False
-            self._close_socket()
-            self._tx_sock = sock
-            self._seq = end_seq
-            self.fixtures = sorted_found
-            if self.active_slot:
-                self.active_slot.rebuild_renderers(self.fixtures, force=False)
-            if self.prev_slot:
-                self.prev_slot.rebuild_renderers(self.fixtures, force=False)
-            self.live_connected = True
-            self._has_ever_connected = True
-            self.connection_state = "live"
-            self._consecutive_send_errors = 0
-            self._connected_at = time.monotonic()
-            self._needs_readback = True
-            self.readback_verified = 0
-            self.last_status_msg = f"LIVE on {len(self.fixtures)} fixture(s) @ {self.fps:.0f} Hz"
-            return True
+                raise
 
-    def _merge_refreshed_fixtures(self, refreshed: List[dict]):
+            with self._lock:
+                if not self.live or self._stop_event.is_set() or self._live_cancel_event.is_set():
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    return False
+                if expected_gen is not None and self._live_generation != expected_gen:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    return False
+                self._close_socket()
+                self._tx_sock = sock
+                self._seq = end_seq
+                self.fixtures = sorted_found
+                if self.active_slot:
+                    self.active_slot.rebuild_renderers(self.fixtures, force=False)
+                if self.prev_slot:
+                    self.prev_slot.rebuild_renderers(self.fixtures, force=False)
+                self.live_connected = True
+                self._has_ever_connected = True
+                self.connection_state = "live"
+                self._consecutive_send_errors = 0
+                self._connected_at = time.monotonic()
+                self._needs_readback = True
+                self.readback_verified = 0
+                self.last_status_msg = f"LIVE on {len(self.fixtures)} fixture(s) @ {self.fps:.0f} Hz"
+                return True
+
+    def _merge_refreshed_fixtures(self, refreshed: List[dict], expected_gen: Optional[int] = None):
         """Merge background periodic refresh into live fixtures without stalling or losing state."""
         if not refreshed:
             return
-        prep_needed: List[dict] = []
-        with self._lock:
-            if not self.live or not self.live_connected or self._stop_event.is_set():
-                return
-            is_virtual = all(f.get("interface") == "virtual" for f in self.fixtures)
-            known = {} if is_virtual else {f["serial"]: f for f in self.fixtures}
-            for rf in refreshed:
-                ser = rf["serial"]
-                prev = known.get(ser)
-                if prev is None:
-                    prep_needed.append(rf)
-                elif prev["ip"] != rf["ip"] or int(prev.get("port", self.transport.port)) != int(rf.get("port", self.transport.port)):
-                    prep_needed.append(rf)
-                known[ser] = rf
-            self.fixtures = sorted(known.values(), key=lambda x: (0 if x["role"] == "bottom" else 1, x["serial"]))
-            if self.active_slot:
-                self.active_slot.rebuild_renderers(self.fixtures, force=False)
-            if self.prev_slot:
-                self.prev_slot.rebuild_renderers(self.fixtures, force=False)
-            start_seq = self._seq
+        with self._live_io_lock:
+            prep_needed: List[dict] = []
+            with self._lock:
+                if not self.live or not self.live_connected or self._stop_event.is_set() or self._live_cancel_event.is_set():
+                    return
+                if expected_gen is not None and self._live_generation != expected_gen:
+                    return
+                is_virtual = all(f.get("interface") == "virtual" for f in self.fixtures)
+                known = {} if is_virtual else {f["serial"]: f for f in self.fixtures}
+                for rf in refreshed:
+                    ser = rf["serial"]
+                    prev = known.get(ser)
+                    if prev is None:
+                        prep_needed.append(rf)
+                    elif prev["ip"] != rf["ip"] or int(prev.get("port", self.transport.port)) != int(rf.get("port", self.transport.port)):
+                        prep_needed.append(rf)
+                    known[ser] = rf
+                self.fixtures = sorted(known.values(), key=lambda x: (0 if x["role"] == "bottom" else 1, x["serial"]))
+                if self.active_slot:
+                    self.active_slot.rebuild_renderers(self.fixtures, force=False)
+                if self.prev_slot:
+                    self.prev_slot.rebuild_renderers(self.fixtures, force=False)
+                start_seq = self._seq
 
-        if prep_needed:
-            prep_sock = self._create_tx_socket(prep_needed)
-            try:
-                end_seq = send_fixture_prep_packets(
-                    prep_sock, prep_needed, seq=start_seq, transport=self.transport, duration_ms=450, rounds=2
-                )
-                with self._lock:
-                    self._seq = end_seq
-            finally:
+            if prep_needed:
+                prep_sock = self._create_tx_socket(prep_needed)
                 try:
-                    prep_sock.close()
-                except OSError:
-                    pass
+                    end_seq = send_fixture_prep_packets(
+                        prep_sock,
+                        prep_needed,
+                        seq=start_seq,
+                        transport=self.transport,
+                        duration_ms=450,
+                        rounds=2,
+                        cancel_event=self._live_cancel_event,
+                    )
+                    with self._lock:
+                        self._seq = end_seq
+                finally:
+                    try:
+                        prep_sock.close()
+                    except OSError:
+                        pass
 
     def discover_fixtures(self) -> List[dict]:
         found = discover_multizone_fixtures(
@@ -694,8 +727,10 @@ class OrchestratorEngine:
         return found
 
     def set_live_mode(self, enable: bool, allow_wait: bool = False) -> Tuple[bool, str]:
-        with self._lock:
-            if not enable:
+        if not enable:
+            with self._lock:
+                self._live_generation += 1
+                self._live_cancel_event.set()
                 self.live = False
                 self.live_connected = False
                 self.connection_state = "preview"
@@ -703,13 +738,20 @@ class OrchestratorEngine:
                 self._needs_readback = False
                 self._close_socket()
                 self.last_status_msg = "Switched to safe virtual preview mode"
+                msg = self.last_status_msg
                 self._discovery_wakeup.set()
-                return True, self.last_status_msg
+            # Fence until any in-flight prep I/O finishes so zero UDP packets leak after return
+            with self._live_io_lock:
+                pass
+            return True, msg
 
+        with self._lock:
             if self.live and self.live_connected and self._tx_sock is not None:
                 return True, "Already in requested mode"
 
             if allow_wait:
+                self._live_generation += 1
+                self._live_cancel_event.clear()
                 self.live = True
                 if not self.live_connected:
                     self.connection_state = "reconnecting" if self._has_ever_connected else "waiting"
@@ -717,22 +759,31 @@ class OrchestratorEngine:
                 self._discovery_wakeup.set()
                 return True, self.last_status_msg
 
+            self._live_generation += 1
+            self._live_cancel_event.clear()
+            gen = self._live_generation
+
         found = discover_multizone_fixtures(
             target_filter=self.target,
             transport=self.transport,
-            stop_event=self._stop_event,
+            stop_event=self._live_cancel_event,
         )
         if not found:
             with self._lock:
-                self.live = False
-                self.live_connected = False
-                self.connection_state = "preview"
-                self.last_status_msg = "Live takeover failed: no LAN multizone fixtures reachable"
-            return False, self.last_status_msg
+                if self._live_generation == gen:
+                    self._live_cancel_event.set()
+                    self.live = False
+                    self.live_connected = False
+                    self.connection_state = "preview"
+                    self.last_status_msg = "Live takeover failed: no LAN multizone fixtures reachable"
+                msg = self.last_status_msg
+            return False, msg
 
         with self._lock:
+            if self._live_generation != gen or self._stop_event.is_set():
+                return False, self.last_status_msg
             self.live = True
-        attached = self._attach_new_session(found)
+        attached = self._attach_new_session(found, expected_gen=gen)
         self._discovery_wakeup.set()
         with self._lock:
             if attached:
@@ -948,7 +999,7 @@ class OrchestratorEngine:
                             safe_sendto(self._tx_sock, pkt, addr, self.transport)
                             self.packets_sent += 1
                             self._consecutive_send_errors = 0
-                        except PermissionError:
+                        except LoopbackPolicyError:
                             raise
                         except OSError:
                             self.send_errors += 1
@@ -999,11 +1050,14 @@ class OrchestratorEngine:
             return
         self._stop_event.clear()
         with self._lock:
-            if self.live and not self.live_connected:
-                self.connection_state = "reconnecting" if self._has_ever_connected else "waiting"
-                self.last_status_msg = "Waiting for LAN fixtures (auto-retrying)..."
-                self._discovery_wakeup.set()
-            elif not self.live:
+            if self.live:
+                self._live_cancel_event.clear()
+                if not self.live_connected:
+                    self.connection_state = "reconnecting" if self._has_ever_connected else "waiting"
+                    self.last_status_msg = "Waiting for LAN fixtures (auto-retrying)..."
+                    self._discovery_wakeup.set()
+            else:
+                self._live_cancel_event.set()
                 self.connection_state = "preview"
         self._thread = threading.Thread(target=self._loop, name="lifx-orchestrator", daemon=True)
         self._discovery_thread = threading.Thread(target=self._discovery_loop, name="lifx-discovery", daemon=True)
@@ -1031,6 +1085,7 @@ class OrchestratorEngine:
                 connected = self.live_connected
                 needs_readback = self._needs_readback
                 connected_at = self._connected_at
+                live_gen = self._live_generation
                 fx_copy = [dict(f) for f in self.fixtures] if connected else []
 
             if not want_live:
@@ -1038,20 +1093,32 @@ class OrchestratorEngine:
                 continue
 
             if not connected:
-                found = discover_multizone_fixtures(
-                    target_filter=self.target,
-                    transport=self.transport,
-                    stop_event=self._stop_event,
-                )
+                try:
+                    found = discover_multizone_fixtures(
+                        target_filter=self.target,
+                        transport=self.transport,
+                        stop_event=self._live_cancel_event,
+                    )
+                except LoopbackPolicyError:
+                    raise
+                except OSError:
+                    found = []
                 if self._stop_event.is_set():
                     break
+                if self._live_cancel_event.is_set():
+                    continue
                 if found:
-                    attached = self._attach_new_session(found)
+                    try:
+                        attached = self._attach_new_session(found, expected_gen=live_gen)
+                    except LoopbackPolicyError:
+                        raise
+                    except OSError:
+                        attached = False
                     if attached:
                         next_refresh = time.monotonic() + self.transport.refresh_interval
                 else:
                     with self._lock:
-                        if self.live and not self.live_connected:
+                        if self.live and not self.live_connected and self._live_generation == live_gen:
                             self.connection_state = "reconnecting" if self._has_ever_connected else "waiting"
                             self.last_status_msg = "Waiting for LAN fixtures (auto-retrying)..."
                     self._discovery_wakeup.wait(timeout=self.transport.retry_interval)
@@ -1067,30 +1134,43 @@ class OrchestratorEngine:
                         fx_copy,
                         transport=self.transport,
                         timeout=0.5,
-                        stop_event=self._stop_event,
+                        stop_event=self._live_cancel_event,
                     )
-                except PermissionError:
+                except LoopbackPolicyError:
                     raise
                 except OSError:
                     ver = []
                 with self._lock:
-                    self._needs_readback = False
-                    if self.live and self.live_connected:
-                        self.readback_verified = len(ver)
-                        if ver:
-                            self.last_status_msg = f"LIVE verified on {len(ver)}/{len(self.fixtures)} fixture(s)"
+                    if self._live_generation == live_gen:
+                        self._needs_readback = False
+                        if self.live and self.live_connected:
+                            self.readback_verified = len(ver)
+                            if ver:
+                                self.last_status_msg = f"LIVE verified on {len(ver)}/{len(self.fixtures)} fixture(s)"
 
             now = time.monotonic()
             if now >= next_refresh:
-                refreshed = discover_multizone_fixtures(
-                    target_filter=self.target,
-                    transport=self.transport,
-                    stop_event=self._stop_event,
-                )
+                try:
+                    refreshed = discover_multizone_fixtures(
+                        target_filter=self.target,
+                        transport=self.transport,
+                        stop_event=self._live_cancel_event,
+                    )
+                except LoopbackPolicyError:
+                    raise
+                except OSError:
+                    refreshed = []
                 if self._stop_event.is_set():
                     break
+                if self._live_cancel_event.is_set():
+                    continue
                 if refreshed:
-                    self._merge_refreshed_fixtures(refreshed)
+                    try:
+                        self._merge_refreshed_fixtures(refreshed, expected_gen=live_gen)
+                    except LoopbackPolicyError:
+                        raise
+                    except OSError:
+                        pass
                 next_refresh = time.monotonic() + self.transport.refresh_interval
                 continue
 
@@ -1104,25 +1184,28 @@ class OrchestratorEngine:
 
     def stop(self, settle_ms: int = 1200):
         self._stop_event.set()
+        self._live_cancel_event.set()
         self._discovery_wakeup.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         if self._discovery_thread and self._discovery_thread.is_alive():
             self._discovery_thread.join(timeout=2.0)
         with self._lock:
-            if self.live and self.live_connected and self._tx_sock is not None and self.latest_frames:
-                for f in self.fixtures:
-                    zones = self.latest_frames.get(f["serial"])
-                    if zones:
-                        lan_colors = [to_lan_hsbk(c) for c in zones]
-                        addr = (f["ip"], int(f.get("port", self.transport.port)))
-                        try:
-                            for pkt in encode_extended_color_zones_packets(f["serial"], self._seq, lan_colors, duration_ms=settle_ms):
-                                safe_sendto(self._tx_sock, pkt, addr, self.transport)
-                            self._seq = (self._seq + 1) & 0xFF
-                        except PermissionError:
-                            raise
-                        except OSError:
-                            pass
-            self._close_socket()
-            self.live_connected = False
+            try:
+                if self.live and self.live_connected and self._tx_sock is not None and self.latest_frames:
+                    for f in self.fixtures:
+                        zones = self.latest_frames.get(f["serial"])
+                        if zones:
+                            lan_colors = [to_lan_hsbk(c) for c in zones]
+                            addr = (f["ip"], int(f.get("port", self.transport.port)))
+                            try:
+                                for pkt in encode_extended_color_zones_packets(f["serial"], self._seq, lan_colors, duration_ms=settle_ms):
+                                    safe_sendto(self._tx_sock, pkt, addr, self.transport)
+                                self._seq = (self._seq + 1) & 0xFF
+                            except LoopbackPolicyError:
+                                raise
+                            except OSError:
+                                pass
+            finally:
+                self._close_socket()
+                self.live_connected = False
