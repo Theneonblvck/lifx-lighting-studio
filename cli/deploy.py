@@ -169,7 +169,7 @@ def _atomic_write_json(path: str, payload: dict):
     fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
+            json.dump(payload, fh, indent=2, allow_nan=False)
             fh.write("\n")
         os.replace(tmp_path, path)
     except Exception:
@@ -874,7 +874,7 @@ def build_daemon_argv(
     if variant:
         argv += ["--variant", str(variant)]
     if modifiers:
-        argv += ["--modifiers-json", json.dumps(modifiers, separators=(",", ":"))]
+        argv += ["--modifiers-json", json.dumps(modifiers, separators=(",", ":"), allow_nan=False)]
     argv += ["--fps", str(fps), "--device", device]
     if not loop:
         argv.append("--once")

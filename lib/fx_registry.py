@@ -8,6 +8,7 @@ thread-safe real-time synthesis & seamless cross-dissolve engine.
 
 from dataclasses import asdict, dataclass
 import json
+import math
 import os
 import re
 import socket
@@ -61,6 +62,25 @@ import zen_tide
 # ---------------------------------------------------------------------------
 
 
+def _require_finite_float(name: str, value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"'{name}' must be a finite number (got {type(value).__name__}: {value!r})")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"'{name}' must be a finite number (got {value!r})")
+    return fval
+
+
+def _require_bool(name: str, value) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"'{name}' must be a boolean true/false (got {type(value).__name__}: {value!r})")
+    return value
+
+
+def _reject_non_finite_json(token: str):
+    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
+
+
 @dataclass
 class ModifierSpec:
     brightness: float = 1.0          # 0.15 .. 2.0
@@ -72,14 +92,21 @@ class ModifierSpec:
     mirror_horizontal: bool = False  # reverse zone order 0..23 <-> 23..0
 
     def clamped(self) -> "ModifierSpec":
+        bri = _require_finite_float("brightness", self.brightness)
+        spd = _require_finite_float("speed", self.speed)
+        hue = _require_finite_float("hue_shift", self.hue_shift)
+        sat = _require_finite_float("sat_scale", self.sat_scale)
+        kel = _require_finite_float("kelvin_offset", self.kelvin_offset)
+        flip = _require_bool("flip_vertical", self.flip_vertical)
+        mir = _require_bool("mirror_horizontal", self.mirror_horizontal)
         return ModifierSpec(
-            brightness=round(clamp(self.brightness, 0.15, 2.0), 3),
-            speed=round(clamp(self.speed, 0.20, 3.0), 3),
-            hue_shift=round(((self.hue_shift + 180.0) % 360.0) - 180.0, 1),
-            sat_scale=round(clamp(self.sat_scale, 0.0, 1.5), 3),
-            kelvin_offset=round(clamp(self.kelvin_offset, -1500.0, 2000.0), 0),
-            flip_vertical=bool(self.flip_vertical),
-            mirror_horizontal=bool(self.mirror_horizontal),
+            brightness=round(clamp(bri, 0.15, 2.0), 3),
+            speed=round(clamp(spd, 0.20, 3.0), 3),
+            hue_shift=round(((hue + 180.0) % 360.0) - 180.0, 1),
+            sat_scale=round(clamp(sat, 0.0, 1.5), 3),
+            kelvin_offset=round(clamp(kel, -1500.0, 2000.0), 0),
+            flip_vertical=flip,
+            mirror_horizontal=mir,
         )
 
     def to_dict(self) -> dict:
@@ -87,16 +114,20 @@ class ModifierSpec:
 
     @classmethod
     def from_dict(cls, data: Optional[dict]) -> "ModifierSpec":
+        if data is None:
+            return cls()
+        if not isinstance(data, dict):
+            raise ValueError(f"Modifiers must be a JSON object (got {type(data).__name__})")
         if not data:
             return cls()
         return cls(
-            brightness=float(data.get("brightness", 1.0)),
-            speed=float(data.get("speed", 1.0)),
-            hue_shift=float(data.get("hue_shift", 0.0)),
-            sat_scale=float(data.get("sat_scale", 1.0)),
-            kelvin_offset=float(data.get("kelvin_offset", 0.0)),
-            flip_vertical=bool(data.get("flip_vertical", False)),
-            mirror_horizontal=bool(data.get("mirror_horizontal", False)),
+            brightness=_require_finite_float("brightness", data["brightness"]) if "brightness" in data else 1.0,
+            speed=_require_finite_float("speed", data["speed"]) if "speed" in data else 1.0,
+            hue_shift=_require_finite_float("hue_shift", data["hue_shift"]) if "hue_shift" in data else 0.0,
+            sat_scale=_require_finite_float("sat_scale", data["sat_scale"]) if "sat_scale" in data else 1.0,
+            kelvin_offset=_require_finite_float("kelvin_offset", data["kelvin_offset"]) if "kelvin_offset" in data else 0.0,
+            flip_vertical=_require_bool("flip_vertical", data["flip_vertical"]) if "flip_vertical" in data else False,
+            mirror_horizontal=_require_bool("mirror_horizontal", data["mirror_horizontal"]) if "mirror_horizontal" in data else False,
         ).clamped()
 
     def apply_zones(self, zones: List[Tuple[float, float, float, float]]) -> List[Tuple[float, float, float, float]]:
@@ -332,8 +363,13 @@ def _validate_preset_entry(entry) -> Optional[str]:
     if var is not None and not isinstance(var, str):
         return "'variant' must be a string or null"
     mods = entry.get("modifiers")
-    if mods is not None and not isinstance(mods, dict):
-        return "'modifiers' must be a JSON object"
+    if mods is not None:
+        if not isinstance(mods, dict):
+            return "'modifiers' must be a JSON object"
+        try:
+            ModifierSpec.from_dict(mods)
+        except ValueError as exc:
+            return f"invalid 'modifiers': {exc}"
     return None
 
 
@@ -349,6 +385,21 @@ def _validate_playlist_entry(entry) -> Optional[str]:
         preset = cue.get("preset")
         if not isinstance(preset, str) or not preset.strip():
             return f"cue #{idx + 1} missing valid 'preset' string"
+        for field_name in ("duration_sec", "transition_sec"):
+            if field_name in cue and cue[field_name] is not None:
+                try:
+                    val = _require_finite_float(field_name, cue[field_name])
+                except ValueError as exc:
+                    return f"cue #{idx + 1} invalid {exc}"
+                if field_name == "duration_sec" and val <= 0.0:
+                    return f"cue #{idx + 1} 'duration_sec' must be > 0"
+                if field_name == "transition_sec" and val < 0.0:
+                    return f"cue #{idx + 1} 'transition_sec' must be >= 0"
+        if "modifiers" in cue and cue["modifiers"] is not None:
+            try:
+                ModifierSpec.from_dict(cue["modifiers"])
+            except ValueError as exc:
+                return f"cue #{idx + 1} invalid 'modifiers': {exc}"
     return None
 
 
@@ -358,7 +409,7 @@ def _atomic_write_json(path: str, payload: dict):
     fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
+            json.dump(payload, fh, indent=2, allow_nan=False)
             fh.write("\n")
         os.replace(tmp_path, path)
     except Exception:
@@ -377,7 +428,7 @@ def load_custom_presets(
         return {}
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+            data = json.load(fh, parse_constant=_reject_non_finite_json)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         if strict:
             raise ConfigLoadError(path, f"malformed JSON: {exc}") from exc
@@ -506,7 +557,7 @@ def load_playlists(
         return {}
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+            data = json.load(fh, parse_constant=_reject_non_finite_json)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         if strict:
             raise ConfigLoadError(path, f"malformed JSON: {exc}") from exc
@@ -545,9 +596,12 @@ def save_playlist(
     playlists = load_playlists(strict=True, config_dir=config_dir)
     entry = {
         "description": description.strip() or "Custom FX orchestration playlist",
-        "loop": bool(loop),
+        "loop": _require_bool("loop", loop),
         "cues": cues,
     }
+    entry_err = _validate_playlist_entry(entry)
+    if entry_err:
+        raise ValueError(f"Invalid playlist '{clean_name}': {entry_err}")
     playlists[clean_name] = entry
     _atomic_write_json(get_playlists_path(config_dir), {"version": 1, "playlists": playlists})
     return entry
@@ -1005,6 +1059,9 @@ class OrchestratorEngine:
         transition_sec: float = 3.5,
         clear_playlist: bool = True,
     ):
+        transition_sec = _require_finite_float("transition_sec", transition_sec)
+        if transition_sec < 0.0:
+            raise ValueError("'transition_sec' must be >= 0")
         base_key, res_variant, res_mods, _meta = resolve_preset(preset_name, variant_override=variant, mod_override=modifiers)
         with self._lock:
             if clear_playlist:
@@ -1051,6 +1108,7 @@ class OrchestratorEngine:
                 self.active_slot.rebuild_renderers(self.fixtures, force=False)
 
     def adjust_modifier(self, field_name: str, delta: float):
+        delta = _require_finite_float("delta", delta)
         with self._lock:
             if not self.active_slot:
                 return

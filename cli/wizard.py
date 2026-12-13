@@ -9,6 +9,7 @@ dual-tube previews right in the terminal (zero external dependencies):
   4. deploy — Live Fixture Discovery, Conflict Check & Daemon/LaunchAgent Setup
 """
 
+import math
 import os
 import sys
 from typing import Callable, Dict, List, Optional, Tuple
@@ -157,6 +158,8 @@ def _ask_float(prompt: str, default: float, lo: float, hi: float, allow_back: bo
         raw = _ask_text(f"{prompt} ({lo}..{hi})", default=f"{default:g}", allow_back=allow_back)
         try:
             val = float(raw)
+            if not math.isfinite(val):
+                raise ValueError("non-finite")
             return clamp(val, lo, hi)
         except ValueError:
             print(f"  {FG_ROSE}Please enter a number between {lo} and {hi}.{RESET}")

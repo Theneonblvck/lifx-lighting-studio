@@ -7,6 +7,7 @@ daemon without cold-restarting or snapping fixture colors.
 """
 
 import json
+import math
 import os
 import select
 import socket
@@ -20,6 +21,19 @@ from lib.fx_registry import ConfigLoadError, ModifierSpec, OrchestratorEngine
 DEFAULT_CLIENT_TIMEOUT = 0.5
 DEFAULT_MAX_REQUEST_BYTES = 65536
 _VALID_MODIFIER_KEYS = frozenset(ModifierSpec().to_dict().keys())
+
+
+def _reject_non_finite_json(token: str):
+    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
+
+
+def _require_finite_nonneg(name: str, value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"'{name}' must be a finite number (got {type(value).__name__}: {value!r})")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(f"'{name}' must be a finite number >= 0 (got {value!r})")
+    return fval
 
 
 class DaemonIPCError(RuntimeError):
@@ -99,7 +113,7 @@ class DaemonIPCServer:
 
         if os.path.lexists(self.sock_path):
             if self._probe_existing_socket():
-                raise RuntimeError(
+                raise DaemonIPCError(
                     f"Another live daemon is already listening on IPC socket '{self.sock_path}'"
                 )
             try:
@@ -277,9 +291,9 @@ class DaemonIPCServer:
 
     def _send_json(self, conn: socket.socket, payload: Dict[str, Any]):
         try:
-            raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+            raw = (json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
             conn.sendall(raw)
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def _handle_client(self, conn: socket.socket):
@@ -321,7 +335,7 @@ class DaemonIPCServer:
                 return
 
             try:
-                req = json.loads(line.decode("utf-8"))
+                req = json.loads(line.decode("utf-8"), parse_constant=_reject_non_finite_json)
             except (UnicodeDecodeError, ValueError) as exc:
                 self._send_json(conn, {"ok": False, "error": f"Malformed JSON request: {exc}"})
                 return
@@ -352,14 +366,15 @@ class DaemonIPCServer:
                 variant = req.get("variant")
                 if variant is not None and not isinstance(variant, str):
                     return {"ok": False, "error": "'variant' must be a string or null"}
-                trans = float(req.get("transition_sec", 3.5))
-                if trans < 0.0:
-                    return {"ok": False, "error": "'transition_sec' must be >= 0"}
+                trans = _require_finite_nonneg("transition_sec", req.get("transition_sec", 3.5))
                 mods_raw = req.get("modifiers")
                 mods_spec = None
                 if mods_raw is not None:
                     if not isinstance(mods_raw, dict):
                         return {"ok": False, "error": "'modifiers' must be a JSON object"}
+                    unknown_m = sorted(set(mods_raw.keys()) - _VALID_MODIFIER_KEYS)
+                    if unknown_m:
+                        return {"ok": False, "error": f"Unknown modifier field(s): {', '.join(unknown_m)}"}
                     mods_spec = ModifierSpec.from_dict(mods_raw)
                 self.engine.load_preset(
                     pname.strip(),
@@ -381,8 +396,8 @@ class DaemonIPCServer:
                 if not isinstance(pl_name, str) or not pl_name.strip():
                     return {"ok": False, "error": "Missing required 'playlist' name"}
                 loop_override = req.get("loop")
-                if loop_override is not None:
-                    loop_override = bool(loop_override)
+                if loop_override is not None and not isinstance(loop_override, bool):
+                    return {"ok": False, "error": "'loop' must be a boolean true/false"}
                 self.engine.start_playlist(pl_name.strip(), loop_override=loop_override)
                 with self._meta_lock:
                     self.mode = "playlist"
@@ -438,8 +453,8 @@ class DaemonIPCServer:
                 return {"ok": True, "message": "Reset live modifiers to defaults", "telemetry": self.build_telemetry()}
 
             if cmd == "cycle_variant":
-                trans = float(req.get("transition_sec", 2.5))
-                nxt = self.engine.cycle_variant(transition_sec=max(0.0, min(30.0, trans)))
+                trans = _require_finite_nonneg("transition_sec", req.get("transition_sec", 2.5))
+                nxt = self.engine.cycle_variant(transition_sec=min(30.0, trans))
                 if not nxt:
                     return {"ok": False, "error": "Active preset has no sub-variants"}
                 return {
@@ -474,7 +489,7 @@ def send_daemon_command(
         except OSError as exc:
             raise DaemonIPCError(f"Cannot connect to studio daemon at '{target_sock}': {exc}") from exc
 
-        payload = (json.dumps(command, separators=(",", ":")) + "\n").encode("utf-8")
+        payload = (json.dumps(command, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
         client.sendall(payload)
 
         chunks = bytearray()

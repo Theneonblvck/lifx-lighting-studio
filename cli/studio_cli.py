@@ -11,6 +11,7 @@ Zero-dependency Python 3 stdlib CLI offering:
 
 import argparse
 import json
+import math
 import os
 import signal
 import socket
@@ -66,14 +67,28 @@ from lib.lan_engine import (
 )
 
 
+def _finite_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(val):
+        raise argparse.ArgumentTypeError(f"must be a finite number (got {raw!r})")
+    return val
+
+
+def _reject_non_finite_json(token: str):
+    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
+
+
 def _add_modifier_args(parser: argparse.ArgumentParser, use_none_defaults: bool = False, include_variant: bool = True):
     if include_variant:
         parser.add_argument("--variant", default=None, help="Preset variant (e.g. hearth, golden_hour, velvet, lowtide)")
-    parser.add_argument("--brightness", type=float, default=None if use_none_defaults else 1.0, help="Brightness scale (0.15–2.0)")
-    parser.add_argument("--speed", type=float, default=None if use_none_defaults else 1.0, help="Speed scale (0.20–3.0)")
-    parser.add_argument("--hue-shift", type=float, default=None if use_none_defaults else 0.0, help="Hue rotation in degrees (-180..+180)")
-    parser.add_argument("--sat-scale", type=float, default=None if use_none_defaults else 1.0, help="Saturation multiplier (0.0–1.5)")
-    parser.add_argument("--kelvin-offset", type=float, default=None if use_none_defaults else 0.0, help="Kelvin shift (-1500..+2000)")
+    parser.add_argument("--brightness", type=_finite_float, default=None if use_none_defaults else 1.0, help="Brightness scale (0.15–2.0)")
+    parser.add_argument("--speed", type=_finite_float, default=None if use_none_defaults else 1.0, help="Speed scale (0.20–3.0)")
+    parser.add_argument("--hue-shift", type=_finite_float, default=None if use_none_defaults else 0.0, help="Hue rotation in degrees (-180..+180)")
+    parser.add_argument("--sat-scale", type=_finite_float, default=None if use_none_defaults else 1.0, help="Saturation multiplier (0.0–1.5)")
+    parser.add_argument("--kelvin-offset", type=_finite_float, default=None if use_none_defaults else 0.0, help="Kelvin shift (-1500..+2000)")
 
     flip_grp = parser.add_mutually_exclusive_group()
     flip_grp.add_argument("--flip-vertical", dest="flip_vertical", action="store_true", default=argparse.SUPPRESS, help="Swap Top and Bottom fixture roles")
@@ -317,31 +332,53 @@ def cmd_play(args):
     _base, res_var, saved_mods, _meta = resolve_preset(args.preset, variant_override=args.variant)
     mods = _mods_from_args(args, base_mods=saved_mods)
     if args.takeover and not args.dry_run:
-        stopped = deploy.stop_conflicting_streamers(unload_agents=True)
+        stopped = deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True)
         if stopped:
             print("Takeover cleared:", ", ".join(stopped), flush=True)
     engine = OrchestratorEngine(fps=args.fps, target=args.device, live=not args.dry_run)
     engine.load_preset(args.preset, variant=res_var, modifiers=mods, transition_sec=0.0)
-    _run_foreground_engine(engine, f"preset:{args.preset}", dry_run=args.dry_run, dry_seconds=args.dry_seconds)
+    owner_lock = None
+    if not args.dry_run:
+        owner_lock = deploy.LiveOwnerLock(kind="fx-script")
+        owner_lock.set_live(True)
+    try:
+        _run_foreground_engine(engine, f"preset:{args.preset}", dry_run=args.dry_run, dry_seconds=args.dry_seconds)
+    finally:
+        if owner_lock is not None:
+            owner_lock.release()
 
 
 def cmd_orchestrate(args):
     if args.takeover and not args.dry_run:
-        stopped = deploy.stop_conflicting_streamers(unload_agents=True)
+        stopped = deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True)
         if stopped:
             print("Takeover cleared:", ", ".join(stopped), flush=True)
     engine = OrchestratorEngine(fps=args.fps, target=args.device, live=not args.dry_run)
     engine.start_playlist(args.playlist, loop_override=not args.once)
-    _run_foreground_engine(engine, f"playlist:{args.playlist}", dry_run=args.dry_run, dry_seconds=args.dry_seconds)
+    owner_lock = None
+    if not args.dry_run:
+        owner_lock = deploy.LiveOwnerLock(kind="fx-script")
+        owner_lock.set_live(True)
+    try:
+        _run_foreground_engine(engine, f"playlist:{args.playlist}", dry_run=args.dry_run, dry_seconds=args.dry_seconds)
+    finally:
+        if owner_lock is not None:
+            owner_lock.release()
 
 
 def cmd_daemon_internal(args):
-    mods = ModifierSpec.from_dict(json.loads(args.modifiers_json)) if args.modifiers_json else None
+    mods = (
+        ModifierSpec.from_dict(json.loads(args.modifiers_json, parse_constant=_reject_non_finite_json))
+        if args.modifiers_json
+        else None
+    )
     engine = OrchestratorEngine(fps=args.fps, target=args.device, live=True)
     if args.mode == "playlist":
         engine.start_playlist(args.target, loop_override=not args.once)
     else:
         engine.load_preset(args.target, variant=args.variant, modifiers=mods, transition_sec=0.0)
+    owner_lock = deploy.LiveOwnerLock(kind="studio-daemon")
+    owner_lock.set_live(True)
     ipc_server = DaemonIPCServer(
         engine=engine,
         sock_path=deploy.resolve_ipc_socket_path(),
@@ -349,11 +386,12 @@ def cmd_daemon_internal(args):
         target=args.target,
         runtime_dir=deploy.get_runtime_dir(),
     )
-    ipc_server.start()
     try:
+        ipc_server.start()
         _run_foreground_engine(engine, f"daemon({args.mode}:{args.target})", dry_run=False, dry_seconds=0.0)
     finally:
         ipc_server.stop()
+        owner_lock.release()
         deploy.mark_daemon_stopped(only_if_pid=os.getpid())
 
 
@@ -390,8 +428,12 @@ def cmd_playlist(args):
             if t_part:
                 bits = t_part[0].split(":")
                 dur = float(bits[0])
+                if not math.isfinite(dur) or dur <= 0.0:
+                    raise ValueError(f"Cue duration must be a finite positive number (got {bits[0]!r})")
                 if len(bits) > 1:
                     xf = float(bits[1])
+                    if not math.isfinite(xf) or xf < 0.0:
+                        raise ValueError(f"Cue transition must be a finite number >= 0 (got {bits[1]!r})")
             cue = {"preset": pname, "duration_sec": dur, "transition_sec": xf}
             if v_part:
                 cue["variant"] = v_part[0]
@@ -567,7 +609,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preset", default=None, help="Initial preset to load in TUI")
     parser.add_argument("--variant", default=None, help="Initial preset variant in TUI")
     parser.add_argument("--playlist", default=None, help="Initial orchestration playlist to start in TUI")
-    parser.add_argument("--fps", type=float, default=20.0, help="Frame rate in Hz (default: 20)")
+    parser.add_argument("--fps", type=_finite_float, default=20.0, help="Frame rate in Hz (default: 20)")
     parser.add_argument("--device", default="all", help="Target selector (default: all)")
 
     sub = parser.add_subparsers(dest="subcommand")
@@ -585,22 +627,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_play = sub.add_parser("play", help="Stream a built-in or custom preset in the foreground")
     p_play.add_argument("preset", help="Preset name (built-in or custom)")
     _add_modifier_args(p_play, use_none_defaults=True)
-    p_play.add_argument("--fps", type=float, default=20.0)
+    p_play.add_argument("--fps", type=_finite_float, default=20.0)
     p_play.add_argument("--device", default="all")
     p_play.add_argument("--takeover", action="store_true", help="Stop conflicting streamers first")
     p_play.add_argument("--dry-run", action="store_true", help="Simulate locally without UDP packets")
-    p_play.add_argument("--dry-seconds", type=float, default=12.0, help="Duration for --dry-run (default: 12s)")
+    p_play.add_argument("--dry-seconds", type=_finite_float, default=12.0, help="Duration for --dry-run (default: 12s)")
     p_play.set_defaults(func=cmd_play)
 
     # orchestrate
     p_orch = sub.add_parser("orchestrate", help="Run a multi-cue playlist with smooth cross-dissolves")
     p_orch.add_argument("playlist", help="Playlist name from config/playlists.json")
     p_orch.add_argument("--once", action="store_true", help="Play once instead of looping")
-    p_orch.add_argument("--fps", type=float, default=20.0)
+    p_orch.add_argument("--fps", type=_finite_float, default=20.0)
     p_orch.add_argument("--device", default="all")
     p_orch.add_argument("--takeover", action="store_true", help="Stop conflicting streamers first")
     p_orch.add_argument("--dry-run", action="store_true")
-    p_orch.add_argument("--dry-seconds", type=float, default=20.0)
+    p_orch.add_argument("--dry-seconds", type=_finite_float, default=20.0)
     p_orch.set_defaults(func=cmd_orchestrate)
 
     # preset CRUD
@@ -632,8 +674,8 @@ def build_parser() -> argparse.ArgumentParser:
     pl_add = pl_sub.add_parser("add-cue", help="Append a cue with optional modifiers to an existing playlist")
     pl_add.add_argument("name")
     pl_add.add_argument("--preset", required=True)
-    pl_add.add_argument("--duration", type=float, default=60.0)
-    pl_add.add_argument("--transition", type=float, default=6.0)
+    pl_add.add_argument("--duration", type=_finite_float, default=60.0)
+    pl_add.add_argument("--transition", type=_finite_float, default=6.0)
     _add_modifier_args(pl_add, use_none_defaults=True)
     p_pl.set_defaults(func=cmd_playlist)
 
@@ -647,7 +689,7 @@ def build_parser() -> argparse.ArgumentParser:
     c_pre = ctl_sub.add_parser("preset", help="Hot-switch active preset with smooth cross-dissolve")
     c_pre.add_argument("preset", help="Preset name (built-in or custom)")
     c_pre.add_argument("--variant", default=None, help="Optional variant override")
-    c_pre.add_argument("--transition", type=float, default=3.5, help="Crossfade seconds (default: 3.5)")
+    c_pre.add_argument("--transition", type=_finite_float, default=3.5, help="Crossfade seconds (default: 3.5)")
     c_pre.add_argument("--json", dest="json_out", action="store_true")
 
     c_pl = ctl_sub.add_parser("playlist", help="Start a multi-cue playlist on the running daemon")
@@ -667,7 +709,7 @@ def build_parser() -> argparse.ArgumentParser:
         cp.add_argument("--json", dest="json_out", action="store_true")
 
     c_var = ctl_sub.add_parser("cycle-variant", help="Cycle variant of active multi-variant preset")
-    c_var.add_argument("--transition", type=float, default=2.5, help="Crossfade seconds (default: 2.5)")
+    c_var.add_argument("--transition", type=_finite_float, default=2.5, help="Crossfade seconds (default: 2.5)")
     c_var.add_argument("--json", dest="json_out", action="store_true")
 
     c_tune = ctl_sub.add_parser("tune", help="Hot-update live modifiers on the running daemon")
@@ -683,7 +725,7 @@ def build_parser() -> argparse.ArgumentParser:
         dp = dep_sub.add_parser(act, help=f"Deploy as {act} (target: <preset> or playlist:<name>)")
         dp.add_argument("target", help="Preset name or 'playlist:<name>'")
         _add_modifier_args(dp, use_none_defaults=True)
-        dp.add_argument("--fps", type=float, default=20.0)
+        dp.add_argument("--fps", type=_finite_float, default=20.0)
         dp.add_argument("--device", default="all")
         dp.add_argument("--once", action="store_true")
         dp.add_argument("--dry-run", action="store_true", help="Preview daemon command or LaunchAgent XML without installing")
@@ -709,7 +751,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_int.add_argument("--target", required=True)
     p_int.add_argument("--variant", default=None)
     p_int.add_argument("--modifiers-json", default=None)
-    p_int.add_argument("--fps", type=float, default=20.0)
+    p_int.add_argument("--fps", type=_finite_float, default=20.0)
     p_int.add_argument("--device", default="all")
     p_int.add_argument("--once", action="store_true")
     p_int.set_defaults(func=cmd_daemon_internal)

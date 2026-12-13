@@ -432,10 +432,116 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
             except Exception as exc:
                 errors.append(("isolated_deploy_daemon", exc))
 
+        def _check_direct_daemon_and_play_isolated_stop():
+            try:
+                with tempfile.TemporaryDirectory() as td, \
+                     MockLifxFixture("d073d5780708", label="LightLines #1 (T)", zones_count=24) as top_fx, \
+                     MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24) as bot_fx:
+                    rdir = os.path.join(td, "rt")
+                    cdir = os.path.join(td, "cfg")
+                    _copy_seed_configs(cdir)
+                    env = os.environ.copy()
+                    env["LIFX_RUNTIME_DIR"] = rdir
+                    env["LIFX_CONFIG_DIR"] = cdir
+                    env["LIFX_LOOPBACK_ONLY"] = "1"
+                    env["LIFX_DISCOVERY_TARGETS"] = f"127.0.0.1:{top_fx.port},127.0.0.1:{bot_fx.port}"
+                    env["LIFX_DISCOVERY_TIMEOUT"] = "0.15"
+
+                    # 1. Direct `_daemon` without pre-written studio.pid -> visible & stoppable
+                    dproc = subprocess.Popen(
+                        [PYTHON, "-u", os.path.join(ROOT_DIR, "cli/studio_cli.py"), "_daemon", "--mode", "preset", "--target", "solstice", "--fps", "20"],
+                        cwd=ROOT_DIR,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    try:
+                        deadline = time.monotonic() + 4.0
+                        telem = None
+                        while time.monotonic() < deadline:
+                            telem = daemon_ipc.query_daemon_telemetry(runtime_dir=rdir, timeout=0.25)
+                            if telem and telem.get("live_connected"):
+                                break
+                            time.sleep(0.05)
+                        self.assertIsNotNone(telem, "Direct _daemon IPC did not come online")
+                        self.assertEqual(telem["pid"], dproc.pid)
+                        self.assertFalse(os.path.exists(deploy.get_pid_file(rdir)))
+
+                        found = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir)
+                        match = [s for s in found if s["pid"] == dproc.pid]
+                        self.assertEqual(len(match), 1, f"Direct _daemon missing from scan: {found}")
+                        self.assertEqual(match[0]["kind"], "studio-daemon")
+
+                        # Duplicate `_daemon` exits non-zero cleanly without traceback & leaves original intact
+                        dup = subprocess.run(
+                            [PYTHON, "-u", os.path.join(ROOT_DIR, "cli/studio_cli.py"), "_daemon", "--mode", "preset", "--target", "solstice", "--fps", "20"],
+                            cwd=ROOT_DIR,
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=5.0,
+                        )
+                        self.assertNotEqual(dup.returncode, 0)
+                        self.assertIn("Error:", dup.stderr)
+                        self.assertNotIn("Traceback", dup.stderr)
+                        telem_after = daemon_ipc.query_daemon_telemetry(runtime_dir=rdir, timeout=0.3)
+                        self.assertIsNotNone(telem_after)
+                        self.assertEqual(telem_after["pid"], dproc.pid)
+
+                        # `deploy stop` terminates direct `_daemon` cleanly
+                        rc_stop, out_stop, err_stop = _run_cli(["deploy", "stop"], env=env)
+                        self.assertEqual(rc_stop, 0, msg=err_stop)
+                        self.assertIn(str(dproc.pid), out_stop)
+                        dproc.wait(timeout=3.0)
+                        self.assertEqual(deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir), [])
+                    finally:
+                        if dproc.poll() is None:
+                            dproc.kill()
+                            dproc.wait(timeout=2.0)
+                        if dproc.stdout:
+                            dproc.stdout.close()
+                        if dproc.stderr:
+                            dproc.stderr.close()
+
+                    # 2. Direct live foreground `play` under isolated LIFX_RUNTIME_DIR -> visible & stoppable
+                    pproc = subprocess.Popen(
+                        [PYTHON, "-u", os.path.join(ROOT_DIR, "cli/studio_cli.py"), "play", "solstice", "--fps", "20"],
+                        cwd=ROOT_DIR,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    try:
+                        t_mark = time.monotonic()
+                        self.assertTrue(top_fx.wait_for(lambda f: len(f.frames_510(since_ts=t_mark)) >= 2, timeout=3.0))
+                        found_p = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir)
+                        match_p = [s for s in found_p if s["pid"] == pproc.pid]
+                        self.assertEqual(len(match_p), 1, f"Direct play missing from scan: {found_p}")
+                        self.assertEqual(match_p[0]["kind"], "fx-script")
+
+                        rc_sp, out_sp, err_sp = _run_cli(["deploy", "stop"], env=env)
+                        self.assertEqual(rc_sp, 0, msg=err_sp)
+                        self.assertIn(str(pproc.pid), out_sp)
+                        pproc.wait(timeout=3.0)
+                        self.assertEqual(deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir), [])
+                    finally:
+                        if pproc.poll() is None:
+                            pproc.kill()
+                            pproc.wait(timeout=2.0)
+                        if pproc.stdout:
+                            pproc.stdout.close()
+                        if pproc.stderr:
+                            pproc.stderr.close()
+            except Exception as exc:
+                errors.append(("direct_daemon_and_play_isolated_stop", exc))
+
         workers = [
             threading.Thread(target=_check_stubborn_sigkill, daemon=True),
             threading.Thread(target=_check_pid_reuse_and_dead_daemon_cleanup, daemon=True),
             threading.Thread(target=_check_isolated_deploy_background_daemon, daemon=True),
+            threading.Thread(target=_check_direct_daemon_and_play_isolated_stop, daemon=True),
         ]
         for w in workers:
             w.start()
@@ -1040,6 +1146,53 @@ class TestSprint03DaemonIPC(unittest.TestCase):
                     finally:
                         bad.close()
 
+                    # Non-finite NaN/Infinity & strict JSON type rejection over raw Unix IPC
+                    raw_bad_payloads = (
+                        b'{"cmd":"modifiers","modifiers":{"brightness":NaN}}\n',
+                        b'{"cmd":"modifiers","modifiers":{"speed":Infinity}}\n',
+                        b'{"cmd":"modifiers","modifiers":{"hue_shift":-Infinity}}\n',
+                        b'{"cmd":"preset","preset":"solstice","transition_sec":NaN}\n',
+                        b'{"cmd":"preset","preset":"solstice","transition_sec":Infinity}\n',
+                        b'{"cmd":"modifiers","modifiers":{"flip_vertical":"false"}}\n',
+                        b'{"cmd":"modifiers","modifiers":{"brightness":true}}\n',
+                        b'{"cmd":"playlist","playlist":"test_show","loop":"true"}\n',
+                    )
+                    for raw_msg in raw_bad_payloads:
+                        cli_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        cli_s.settimeout(1.0)
+                        try:
+                            cli_s.connect(sock_path)
+                            cli_s.sendall(raw_msg)
+                            raw_resp = json.loads(cli_s.recv(4096).decode("utf-8").splitlines()[0])
+                            self.assertFalse(raw_resp["ok"], f"Unexpected ok=True for {raw_msg!r}: {raw_resp}")
+                        finally:
+                            cli_s.close()
+
+                    # CLI rejection of NaN/Inf/invalid bounds (clean stderr, no traceback, no NaN JSON persisted)
+                    for bad_argv in (
+                        ["ctl", "tune", "--brightness", "nan"],
+                        ["ctl", "tune", "--speed", "inf"],
+                        ["ctl", "preset", "afterglow", "--transition", "nan"],
+                        ["ctl", "preset", "afterglow", "--transition", "-1"],
+                        ["play", "solstice", "--brightness", "nan", "--dry-run"],
+                        ["preset", "save", "nan_test_fx", "--base", "solstice", "--brightness", "nan"],
+                        ["playlist", "add-cue", "test_show", "--preset", "solstice", "--duration", "0"],
+                    ):
+                        rc_nf, _onf, err_nf = _run_cli_inproc(bad_argv, inproc_env)
+                        self.assertNotEqual(rc_nf, 0, f"Expected non-zero for {bad_argv}")
+                        self.assertNotIn("Traceback", err_nf, f"Traceback on {bad_argv}: {err_nf}")
+                    self.assertNotIn("nan_test_fx", fx_registry.load_custom_presets(config_dir=cfg_dir))
+
+                    # Direct ModifierSpec validation rejects non-finite floats and wrong types
+                    for bad_spec in (
+                        lambda: fx_registry.ModifierSpec(brightness=float("nan")).clamped(),
+                        lambda: fx_registry.ModifierSpec.from_dict({"flip_vertical": "false"}),
+                        lambda: fx_registry.ModifierSpec.from_dict({"brightness": True}),
+                        lambda: fx_registry.ModifierSpec.from_dict({"speed": float("inf")}),
+                    ):
+                        with self.assertRaises(ValueError):
+                            bad_spec()
+
                     # Unknown command & bad ctl preset
                     unk_resp = daemon_ipc.send_daemon_command({"cmd": "bogus_cmd"}, runtime_dir=long_rt)
                     self.assertFalse(unk_resp["ok"])
@@ -1047,15 +1200,22 @@ class TestSprint03DaemonIPC(unittest.TestCase):
                     rc_badp, _ob, err_badp = _run_cli_inproc(["ctl", "preset", "nonexistent_fx"], inproc_env)
                     self.assertNotEqual(rc_badp, 0)
                     self.assertNotIn("Traceback", err_badp)
-                    # Keep half-open stalled client open across several 20Hz ticks to prove zero stall
+                    # Keep half-open stalled client open across several 20Hz ticks & verify live 510 survives abuse
+                    t_post_abuse = time.monotonic()
                     time.sleep(0.28)
                 finally:
                     stalled.close()
 
-                # Verify 20Hz wire stream never stalled during IPC abuse & PID stayed identical
+                # Verify 20Hz wire stream never stalled or died during NaN/type/IPC abuse & PID stayed identical
+                self.assertIsNone(daemon_proc.poll(), "Live daemon crashed during IPC/NaN abuse")
                 after_telem = daemon_ipc.query_daemon_telemetry(runtime_dir=long_rt, timeout=0.5)
                 self.assertEqual(after_telem["pid"], orig_pid)
+                self.assertIs(after_telem["modifiers"]["flip_vertical"], False)
+                for mf in ("brightness", "speed", "hue_shift", "sat_scale", "kelvin_offset"):
+                    self.assertTrue(math.isfinite(after_telem["modifiers"][mf]))
                 for fx in (top_fx, bot_fx):
+                    pframes = fx.frames_510(since_ts=t_post_abuse)
+                    self.assertGreaterEqual(len(pframes), 3, "Live 20Hz 510 stream stopped after IPC/NaN abuse")
                     sframes = fx.frames_510(since_ts=t_stress)
                     self.assertGreaterEqual(len(sframes), 4)
                     for i in range(1, len(sframes)):
