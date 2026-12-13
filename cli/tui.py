@@ -296,7 +296,7 @@ def render_dashboard_frame(snap: dict, ui: StudioUIState, cols: int, rows: int) 
     if ui.notice:
         lines.append(f"{FG_AMBER}› {ui.notice}{RESET}")
     lines.append(
-        f"{DIM}↑↓ Nav  ⏎ Crossfade  1-7 Jump  Tab View  b/B s/S h/H c/C k/K Tune  "
+        f"{DIM}↑↓ Nav  ⏎ Crossfade  1-9 Jump  Tab View  b/B s/S h/H c/C k/K Tune  "
         f"v Var  f Flip  m Mir  0 Reset  Space Pause  w Save  W Wizard  e Cue  d Deploy  : Cmd  q Quit{RESET}"
     )
 
@@ -578,6 +578,104 @@ class InteractiveStudioTUI:
         except Exception as exc:
             self.ui.notice = f"Command error: {exc}"
 
+    def handle_key(self, key: str, snap: Optional[dict] = None) -> bool:
+        """Dispatch a single decoded hotkey. Returns False on quit, True otherwise."""
+        if not key:
+            return True
+        if snap is None:
+            snap = self.engine.get_snapshot()
+
+        if key in ("q", "\x03"):
+            return False
+        elif key == "\t":
+            self.ui.tab = "playlists" if self.ui.tab == "presets" else "presets"
+            self.ui.cursor = 0
+        elif key == "UP":
+            self.ui.cursor = max(0, self.ui.cursor - 1)
+        elif key == "DOWN":
+            items = self.ui.catalog_items()
+            self.ui.cursor = min(max(0, len(items) - 1), self.ui.cursor + 1)
+        elif key in ("\r", "\n"):
+            items = self.ui.catalog_items()
+            if items and self.ui.cursor < len(items):
+                item = items[self.ui.cursor]
+                if item["kind"] == "playlist":
+                    self.engine.start_playlist(item["name"])
+                    self.ui.notice = f"Orchestrating '{item['name']}'"
+                else:
+                    self.engine.load_preset(item["name"], transition_sec=self.ui.fade_sec)
+                    self.ui.notice = f"Crossfading -> {item['name']} ({self.ui.fade_sec:.1f}s)"
+        elif key in "123456789":
+            keys = list(BUILTIN_PRESETS.keys())
+            idx = int(key) - 1
+            if idx < len(keys):
+                self.engine.load_preset(keys[idx], transition_sec=self.ui.fade_sec)
+                self.ui.tab = "presets"
+                self.ui.cursor = idx
+                self.ui.notice = f"Crossfading -> {keys[idx]} ({self.ui.fade_sec:.1f}s)"
+        elif key == "b":
+            self.engine.adjust_modifier("brightness", -0.05)
+        elif key == "B":
+            self.engine.adjust_modifier("brightness", +0.05)
+        elif key == "s":
+            self.engine.adjust_modifier("speed", -0.10)
+        elif key == "S":
+            self.engine.adjust_modifier("speed", +0.10)
+        elif key == "h":
+            self.engine.adjust_modifier("hue_shift", -10.0)
+        elif key == "H":
+            self.engine.adjust_modifier("hue_shift", +10.0)
+        elif key == "c":
+            self.engine.adjust_modifier("sat_scale", -0.08)
+        elif key == "C":
+            self.engine.adjust_modifier("sat_scale", +0.08)
+        elif key == "k":
+            self.engine.adjust_modifier("kelvin_offset", -150.0)
+        elif key == "K":
+            self.engine.adjust_modifier("kelvin_offset", +150.0)
+        elif key == "[":
+            self.ui.fade_sec = clamp(self.ui.fade_sec - 0.5, 0.5, 15.0)
+        elif key == "]":
+            self.ui.fade_sec = clamp(self.ui.fade_sec + 0.5, 0.5, 15.0)
+        elif key == "v":
+            nv = self.engine.cycle_variant(transition_sec=min(self.ui.fade_sec, 3.0))
+            self.ui.notice = f"Variant -> {nv}" if nv else "Active preset has no sub-variants."
+        elif key == "f":
+            cur = snap["modifiers"]["flip_vertical"]
+            self.engine.update_modifiers(flip_vertical=not cur)
+            self.ui.notice = f"Vertical Top/Bottom flip -> {'ON' if not cur else 'OFF'}"
+        elif key == "m":
+            cur = snap["modifiers"]["mirror_horizontal"]
+            self.engine.update_modifiers(mirror_horizontal=not cur)
+            self.ui.notice = f"Horizontal mirror -> {'ON' if not cur else 'OFF'}"
+        elif key == "0":
+            self.engine.reset_modifiers()
+            self.ui.notice = "Reset modifiers to defaults."
+        elif key == " ":
+            self.engine.toggle_pause()
+        elif key == "n":
+            self.engine.next_cue()
+        elif key == "N":
+            self.engine.prev_cue()
+        elif key == "r":
+            found = self.engine.discover_fixtures()
+            self.ui.notice = f"Rediscovered {len(found)} live fixture(s)."
+        elif key == "w":
+            self._wizard_save_custom()
+        elif key == "W":
+            self._launch_wizard()
+        elif key == "e":
+            self._wizard_add_cue()
+        elif key == "x":
+            self._wizard_delete_selected()
+        elif key == "d":
+            self._wizard_deploy()
+        elif key == ":":
+            self._run_command_bar()
+        elif key == "?":
+            self.ui.show_help = not self.ui.show_help
+        return True
+
     def run(self):
         self.engine.start()
         self._enter_raw()
@@ -593,95 +691,8 @@ class InteractiveStudioTUI:
                 if not key:
                     continue
 
-                if key in ("q", "\x03"):
+                if not self.handle_key(key, snap):
                     break
-                elif key == "\t":
-                    self.ui.tab = "playlists" if self.ui.tab == "presets" else "presets"
-                    self.ui.cursor = 0
-                elif key == "UP":
-                    self.ui.cursor = max(0, self.ui.cursor - 1)
-                elif key == "DOWN":
-                    items = self.ui.catalog_items()
-                    self.ui.cursor = min(max(0, len(items) - 1), self.ui.cursor + 1)
-                elif key in ("\r", "\n"):
-                    items = self.ui.catalog_items()
-                    if items and self.ui.cursor < len(items):
-                        item = items[self.ui.cursor]
-                        if item["kind"] == "playlist":
-                            self.engine.start_playlist(item["name"])
-                            self.ui.notice = f"Orchestrating '{item['name']}'"
-                        else:
-                            self.engine.load_preset(item["name"], transition_sec=self.ui.fade_sec)
-                            self.ui.notice = f"Crossfading -> {item['name']} ({self.ui.fade_sec:.1f}s)"
-                elif key in "1234567":
-                    keys = list(BUILTIN_PRESETS.keys())
-                    idx = int(key) - 1
-                    if idx < len(keys):
-                        self.engine.load_preset(keys[idx], transition_sec=self.ui.fade_sec)
-                        self.ui.tab = "presets"
-                        self.ui.cursor = idx
-                        self.ui.notice = f"Crossfading -> {keys[idx]} ({self.ui.fade_sec:.1f}s)"
-                elif key == "b":
-                    self.engine.adjust_modifier("brightness", -0.05)
-                elif key == "B":
-                    self.engine.adjust_modifier("brightness", +0.05)
-                elif key == "s":
-                    self.engine.adjust_modifier("speed", -0.10)
-                elif key == "S":
-                    self.engine.adjust_modifier("speed", +0.10)
-                elif key == "h":
-                    self.engine.adjust_modifier("hue_shift", -10.0)
-                elif key == "H":
-                    self.engine.adjust_modifier("hue_shift", +10.0)
-                elif key == "c":
-                    self.engine.adjust_modifier("sat_scale", -0.08)
-                elif key == "C":
-                    self.engine.adjust_modifier("sat_scale", +0.08)
-                elif key == "k":
-                    self.engine.adjust_modifier("kelvin_offset", -150.0)
-                elif key == "K":
-                    self.engine.adjust_modifier("kelvin_offset", +150.0)
-                elif key == "[":
-                    self.ui.fade_sec = clamp(self.ui.fade_sec - 0.5, 0.5, 15.0)
-                elif key == "]":
-                    self.ui.fade_sec = clamp(self.ui.fade_sec + 0.5, 0.5, 15.0)
-                elif key == "v":
-                    nv = self.engine.cycle_variant(transition_sec=min(self.ui.fade_sec, 3.0))
-                    self.ui.notice = f"Variant -> {nv}" if nv else "Active preset has no sub-variants."
-                elif key == "f":
-                    cur = snap["modifiers"]["flip_vertical"]
-                    self.engine.update_modifiers(flip_vertical=not cur)
-                    self.ui.notice = f"Vertical Top/Bottom flip -> {'ON' if not cur else 'OFF'}"
-                elif key == "m":
-                    cur = snap["modifiers"]["mirror_horizontal"]
-                    self.engine.update_modifiers(mirror_horizontal=not cur)
-                    self.ui.notice = f"Horizontal mirror -> {'ON' if not cur else 'OFF'}"
-                elif key == "0":
-                    self.engine.reset_modifiers()
-                    self.ui.notice = "Reset modifiers to defaults."
-                elif key == " ":
-                    self.engine.toggle_pause()
-                elif key == "n":
-                    self.engine.next_cue()
-                elif key == "N":
-                    self.engine.prev_cue()
-                elif key == "r":
-                    found = self.engine.discover_fixtures()
-                    self.ui.notice = f"Rediscovered {len(found)} live fixture(s)."
-                elif key == "w":
-                    self._wizard_save_custom()
-                elif key == "W":
-                    self._launch_wizard()
-                elif key == "e":
-                    self._wizard_add_cue()
-                elif key == "x":
-                    self._wizard_delete_selected()
-                elif key == "d":
-                    self._wizard_deploy()
-                elif key == ":":
-                    self._run_command_bar()
-                elif key == "?":
-                    self.ui.show_help = not self.ui.show_help
         finally:
             self._leave_raw()
             self.engine.stop()

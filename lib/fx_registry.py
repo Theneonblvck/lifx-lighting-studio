@@ -1,7 +1,7 @@
 """
 Unified FX Preset Registry, Live Modifier Pipeline, and Cross-Dissolve Orchestrator.
 
-Wraps all zero-dependency LAN effects (Solstice + 6 generative presets) plus
+Wraps all zero-dependency LAN effects (Solstice + 8 generative presets) plus
 user-saved modified presets and timed multi-cue playlists behind a single
 thread-safe real-time synthesis & seamless cross-dissolve engine.
 """
@@ -44,9 +44,11 @@ from lib.lan_engine import (
     verify_live_readback,
 )
 
+import afterglow
 import aurora_curtain
 import bioluminescence
 import monsoon_glass
+import night_sky
 import pendulum_loom
 import solstice
 import stained_prism
@@ -103,7 +105,7 @@ class ModifierSpec:
         for h, s, b, k in src:
             nh = (h + self.hue_shift) % 360.0
             ns = clamp(s * self.sat_scale, 0.0, 1.0)
-            nb = clamp(b * self.brightness, 0.03, 0.96)
+            nb = clamp(b * self.brightness, 0.008, 0.96)
             nk = clamp(k + self.kelvin_offset, 1500.0, 9000.0)
             out.append((nh, ns, nb, nk))
         return out
@@ -209,6 +211,28 @@ BUILTIN_PRESETS = {
         "default_variant": None,
         "fade_factor": 6.6,
         "factory": lambda zone_count, role, fixture_index, variant=None, brightness=1.0, speed=1.0: zen_tide.ZenTideRenderer(
+            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=brightness, speed=speed
+        ),
+    },
+    "afterglow": {
+        "title": "Afterglow",
+        "category": "Late-Night",
+        "description": afterglow.DESCRIPTION,
+        "variants": list(afterglow.PALETTES.keys()),
+        "default_variant": "afterglow",
+        "fade_factor": 5.6,
+        "factory": lambda zone_count, role, fixture_index, variant="afterglow", brightness=1.0, speed=1.0: afterglow.AfterglowRenderer(
+            zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=brightness, speed=speed, variant=variant or "afterglow"
+        ),
+    },
+    "night_sky": {
+        "title": "Night Sky",
+        "category": "Celestial",
+        "description": night_sky.DESCRIPTION,
+        "variants": [],
+        "default_variant": None,
+        "fade_factor": 4.6,
+        "factory": lambda zone_count, role, fixture_index, variant=None, brightness=1.0, speed=1.0: night_sky.NightSkyRenderer(
             zone_count=zone_count, role=role, fixture_index=fixture_index, brightness=brightness, speed=speed
         ),
     },

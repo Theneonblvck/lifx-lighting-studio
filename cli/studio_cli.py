@@ -60,7 +60,7 @@ from lib.lan_engine import (
 
 
 def _add_modifier_args(parser: argparse.ArgumentParser, use_none_defaults: bool = False):
-    parser.add_argument("--variant", default=None, help="Preset variant (e.g. hearth, golden_hour, ember_lounge, desert_dusk)")
+    parser.add_argument("--variant", default=None, help="Preset variant (e.g. hearth, golden_hour, velvet, lowtide)")
     parser.add_argument("--brightness", type=float, default=None if use_none_defaults else 1.0, help="Brightness scale (0.15–2.0)")
     parser.add_argument("--speed", type=float, default=None if use_none_defaults else 1.0, help="Speed scale (0.20–3.0)")
     parser.add_argument("--hue-shift", type=float, default=None if use_none_defaults else 0.0, help="Hue rotation in degrees (-180..+180)")

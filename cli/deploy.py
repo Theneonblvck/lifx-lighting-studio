@@ -42,6 +42,7 @@ STREAMER_SIGNATURES = (
     "effects/studio.py",
     "effects/afterglow.py",
     "effects/morning.py",
+    "effects/night_sky.py",
     "effects/night-sky.py",
     "ragga_dub_daemon.py",
     "cli/studio_cli.py play",

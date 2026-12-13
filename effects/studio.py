@@ -46,7 +46,7 @@ def main():
     parser = argparse.ArgumentParser(description="LIFX Lighting Studio — FX Preset Launcher")
     parser.add_argument("preset", nargs="?", choices=list(BUILTIN_PRESETS.keys()), help="Preset name to launch")
     parser.add_argument("--list", action="store_true", help="List available presets and exit")
-    parser.add_argument("--variant", default=None, help="Optional variant for multi-variant presets (e.g. solstice)")
+    parser.add_argument("--variant", default=None, help="Optional variant for multi-variant presets (e.g. solstice, afterglow)")
     parser.add_argument("--brightness", type=float, default=1.0, help="Global brightness scale (0.15–2.0)")
     parser.add_argument("--speed", type=float, default=1.0, help="Tempo scale (0.2–3.0)")
     parser.add_argument("--fps", type=float, default=20.0, help="Frame rate in Hz (default: 20)")

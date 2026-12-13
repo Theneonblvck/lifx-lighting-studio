@@ -811,6 +811,8 @@ def discover_multizone_fixtures(
         sock_list = [s for _, _, _, s in socks]
         found: Dict[str, dict] = {}
         queried = set()
+        # Ensure the receive loop always gets a real listen window even under heavy CPU scheduling jitter
+        deadline = max(deadline, time.monotonic() + min(eff_timeout, 0.12))
 
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
@@ -994,10 +996,11 @@ def run_dry_check(name: str, description: str, renderer_factory, brightness: flo
 
     print(f"[DRY-RUN] {name} — {description}", flush=True)
     max_bri_jump = 0.0
-    max_rgb_jump = 0.0
+    max_rgb_sq = 0.0
     min_bri, max_bri = 1.0, 0.0
     min_k, max_k = 9000, 1500
     prev_frames = {"bottom": None, "top": None}
+    prev_rgbs = {"bottom": None, "top": None}
 
     steps = int(duration_s / dt)
     for step in range(steps):
@@ -1008,6 +1011,7 @@ def run_dry_check(name: str, description: str, renderer_factory, brightness: flo
         for role, frame in (("bottom", b_hsbk), ("top", t_hsbk)):
             if len(frame) != 24:
                 sys.exit(f"[FAIL] {name} ({role}) returned {len(frame)} zones instead of 24")
+            cur_rgb = []
             for h, s, b, k in frame:
                 if not (0.0 <= s <= 1.0 and 0.0 <= b <= 1.0 and 1500 <= k <= 9000):
                     sys.exit(f"[FAIL] {name} ({role}) out-of-range HSBK: {(h, s, b, k)}")
@@ -1019,18 +1023,21 @@ def run_dry_check(name: str, description: str, renderer_factory, brightness: flo
                     min_k = k
                 if k > max_k:
                     max_k = k
+                cur_rgb.append(hsb_to_rgb(h, s, b))
             prev = prev_frames[role]
-            if prev is not None:
+            prev_rgb = prev_rgbs[role]
+            if prev is not None and prev_rgb is not None:
                 for z in range(24):
                     db = abs(frame[z][2] - prev[z][2])
                     if db > max_bri_jump:
                         max_bri_jump = db
-                    r0, g0, b0 = hsb_to_rgb(prev[z][0], prev[z][1], prev[z][2])
-                    r1, g1, b1 = hsb_to_rgb(frame[z][0], frame[z][1], frame[z][2])
-                    drgb = math.sqrt((r1 - r0) ** 2 + (g1 - g0) ** 2 + (b1 - b0) ** 2)
-                    if drgb > max_rgb_jump:
-                        max_rgb_jump = drgb
+                    r0, g0, b0 = prev_rgb[z]
+                    r1, g1, b1 = cur_rgb[z]
+                    dr_sq = (r1 - r0) ** 2 + (g1 - g0) ** 2 + (b1 - b0) ** 2
+                    if dr_sq > max_rgb_sq:
+                        max_rgb_sq = dr_sq
             prev_frames[role] = frame
+            prev_rgbs[role] = cur_rgb
 
         if step in (0, int(10.0 / dt), int(22.0 / dt)):
             b_h = [round(c[0], 0) for c in b_hsbk]
@@ -1043,6 +1050,7 @@ def run_dry_check(name: str, description: str, renderer_factory, brightness: flo
                 flush=True,
             )
 
+    max_rgb_jump = math.sqrt(max_rgb_sq)
     print(
         f"[OK] {name}: {steps} frames @ {fps:.0f}Hz | bri=[{min_bri:.2f}..{max_bri:.2f}] K=[{int(min_k)}..{int(max_k)}] "
         f"| max_dBri={max_bri_jump:.4f}/frame max_dRGB={max_rgb_jump:.4f}/frame",

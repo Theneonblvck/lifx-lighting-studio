@@ -208,6 +208,9 @@ def _ask_choice(
 MOOD_MAP: Dict[str, Tuple[str, Optional[str], str]] = {
     "hearth": ("solstice", "hearth", "Warm layered ember garnet, copper & honey buoyancy"),
     "lounge": ("solstice", "ember_lounge", "Deep late-night mahogany, smoked ruby & taper candle glow"),
+    "afterglow": ("afterglow", "afterglow", "Sensual rose-crimson melting into warm amber embers"),
+    "overnight": ("afterglow", "lowtide", "Overnight smoky teal -> indigo -> deep violet 5h dimming & slowing arc"),
+    "starlight": ("night_sky", None, "Deep twilight blue-violet sky with localized twinkling starlight"),
     "ocean": ("bioluminescence", None, "Pelagic darkness with glowing dinoflagellate teal wakes"),
     "aurora": ("aurora_curtain", None, "Vertical folding emerald & violet polar curtain"),
     "rain": ("monsoon_glass", None, "Rain-washed storm indigo with warm amber droplet bokeh"),
@@ -215,6 +218,20 @@ MOOD_MAP: Dict[str, Tuple[str, Optional[str], str]] = {
     "zen": ("zen_tide", None, "James Turrell architectural Kelvin tide & raked-sand ribs"),
     "kinetic": ("pendulum_loom", None, "Polyrhythmic phasing pendulums & hourglass geometry"),
 }
+
+MOOD_OPTIONS: List[Tuple[str, str, str]] = [
+    ("hearth", "Cozy Hearth & Warm Ember", "Multi-layered terracotta, molten copper, honey & candlelight"),
+    ("lounge", "Deep Late-Night Smolder", "Intimate low-luminance mahogany, ruby & aged amber"),
+    ("afterglow", "Late-Night Afterglow", "Sensual low-luminance rose-crimson melting into warm amber embers"),
+    ("overnight", "Overnight Lowtide Drift", "Smoky teal -> indigo -> deep violet 5h sleep sink (dims & slows)"),
+    ("starlight", "Starlight Night Sky", "Deep twilight blue-violet canopy with localized twinkling stars"),
+    ("aurora", "Ethereal Boreal Sky", "Emerald bottom drapery rising into violet/rose upper corona"),
+    ("rain", "Neo-Noir Rainy Window", "Storm indigo glass with gliding warm streetlamp bokeh"),
+    ("ocean", "Abyssal Bioluminescence", "Living teal-aqua swimmers with decaying phosphor trails"),
+    ("prism", "Cathedral Solar Prism", "Slow slanted sunlight shafts with real spectral edges"),
+    ("zen", "Minimalist Architectural Zen", "Ultra-low-sat 1750K–5800K Kelvin sculpture & sand ribs"),
+    ("kinetic", "Hypnotic Kinetic Weave", "Polyrhythmic pendulums drifting in & out of sync"),
+]
 
 
 def wizard_mood(on_apply: Optional[Callable] = None) -> Optional[dict]:
@@ -230,17 +247,7 @@ def wizard_mood(on_apply: Optional[Callable] = None) -> Optional[dict]:
         try:
             if step == 1:
                 _banner("Mood-to-FX Designer", 1, 5, "Pick the atmosphere you want the room to feel like.")
-                vibe_opts = [
-                    ("hearth", "Cozy Hearth & Warm Ember", "Multi-layered terracotta, molten copper, honey & candlelight"),
-                    ("lounge", "Deep Late-Night Smolder", "Intimate low-luminance mahogany, ruby & aged amber"),
-                    ("aurora", "Ethereal Boreal Sky", "Emerald bottom drapery rising into violet/rose upper corona"),
-                    ("rain", "Neo-Noir Rainy Window", "Storm indigo glass with gliding warm streetlamp bokeh"),
-                    ("ocean", "Abyssal Bioluminescence", "Living teal-aqua swimmers with decaying phosphor trails"),
-                    ("prism", "Cathedral Solar Prism", "Slow slanted sunlight shafts with real spectral edges"),
-                    ("zen", "Minimalist Architectural Zen", "Ultra-low-sat 1750K–5800K Kelvin sculpture & sand ribs"),
-                    ("kinetic", "Hypnotic Kinetic Weave", "Polyrhythmic pendulums drifting in & out of sync"),
-                ]
-                state["vibe"] = _ask_choice("Choose mood", vibe_opts, default_idx=1, allow_back=False)
+                state["vibe"] = _ask_choice("Choose mood", MOOD_OPTIONS, default_idx=1, allow_back=False)
                 step = 2
 
             elif step == 2:
@@ -477,6 +484,14 @@ STARTER_ARCS = {
             {"preset": "aurora_curtain", "duration_sec": 120, "transition_sec": 9},
             {"preset": "bioluminescence", "duration_sec": 120, "transition_sec": 9},
             {"preset": "pendulum_loom", "duration_sec": 90, "transition_sec": 8},
+        ],
+    ),
+    "midnight": (
+        "Midnight Unwind (Afterglow -> Night Sky -> Lowtide Overnight)",
+        [
+            {"preset": "afterglow", "variant": "afterglow", "duration_sec": 150, "transition_sec": 10},
+            {"preset": "night_sky", "duration_sec": 180, "transition_sec": 10},
+            {"preset": "afterglow", "variant": "lowtide", "duration_sec": 300, "transition_sec": 12},
         ],
     ),
 }
