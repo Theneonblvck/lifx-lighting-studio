@@ -133,12 +133,19 @@ class ModifierSpec:
     def apply_zones(self, zones: List[Tuple[float, float, float, float]]) -> List[Tuple[float, float, float, float]]:
         """Apply non-destructive post-render color/spatial modifiers to HSBK zones."""
         src = list(reversed(zones)) if self.mirror_horizontal else zones
+        hue_shift = self.hue_shift
+        sat_scale = self.sat_scale
+        brightness = self.brightness
+        kelvin_offset = self.kelvin_offset
         out = []
         for h, s, b, k in src:
-            nh = (h + self.hue_shift) % 360.0
-            ns = clamp(s * self.sat_scale, 0.0, 1.0)
-            nb = clamp(b * self.brightness, 0.008, 0.96)
-            nk = clamp(k + self.kelvin_offset, 1500.0, 9000.0)
+            nh = (h + hue_shift) % 360.0
+            ns = s * sat_scale
+            ns = 0.0 if ns < 0.0 else (1.0 if ns > 1.0 else ns)
+            nb = b * brightness
+            nb = 0.008 if nb < 0.008 else (0.96 if nb > 0.96 else nb)
+            nk = k + kelvin_offset
+            nk = 1500.0 if nk < 1500.0 else (9000.0 if nk > 9000.0 else nk)
             out.append((nh, ns, nb, nk))
         return out
 
@@ -633,20 +640,18 @@ def cross_dissolve_zones(
     progress: float,
 ) -> List[Tuple[float, float, float, float]]:
     """C2-smooth RGB + Kelvin cross-dissolve between two 24-zone HSBK frames."""
-    u = smootherstep(clamp(progress))
+    u = smootherstep(0.0 if progress < 0.0 else (1.0 if progress > 1.0 else progress))
     if u <= 1e-4:
         return zones_a
     if u >= 1.0 - 1e-4:
         return zones_b
+    _h2r = hsb_to_rgb
+    _r2h = rgb_to_hsbk
     out = []
     for (h0, s0, b0, k0), (h1, s1, b1, k1) in zip(zones_a, zones_b):
-        r0, g0, bl0 = hsb_to_rgb(h0, s0, b0)
-        r1, g1, bl1 = hsb_to_rgb(h1, s1, b1)
-        r = r0 + (r1 - r0) * u
-        g = g0 + (g1 - g0) * u
-        bl = bl0 + (bl1 - bl0) * u
-        k = k0 + (k1 - k0) * u
-        out.append(rgb_to_hsbk(r, g, bl, k))
+        r0, g0, bl0 = _h2r(h0, s0, b0)
+        r1, g1, bl1 = _h2r(h1, s1, b1)
+        out.append(_r2h(r0 + (r1 - r0) * u, g0 + (g1 - g0) * u, bl0 + (bl1 - bl0) * u, k0 + (k1 - k0) * u))
     return out
 
 
@@ -1411,10 +1416,11 @@ class OrchestratorEngine:
 
     def _loop(self):
         interval = 1.0 / self.fps
+        max_dt = min(0.10, interval * 2.0)
         last = time.monotonic()
         while not self._stop_event.is_set():
             now = time.monotonic()
-            dt = clamp(now - last, 0.005, 0.20)
+            dt = clamp(now - last, 0.005, max_dt)
             last = now
             self.step_frame(dt)
             rem = interval - (time.monotonic() - now)

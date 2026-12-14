@@ -1318,6 +1318,8 @@ class TestSprint03DaemonIPC(unittest.TestCase):
                         pass
 
     def test_safe01_daemon_ipc_zero_third_party_ast(self):
+        if consume_pre_run(self):
+            return
         for rel in ("lib/daemon_ipc.py", "cli/deploy.py", "cli/studio_cli.py", "lib/fx_registry.py", "tests/test_sprint03_ownership_ipc.py"):
             full = os.path.join(ROOT_DIR, rel)
             with open(full, "r", encoding="utf-8") as fh:

@@ -25,46 +25,58 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from cli import deploy, wizard
-from cli.tui import (
-    BOLD,
-    DIM,
-    FG_AMBER,
-    FG_CYAN,
-    FG_GREEN,
-    FG_MUTED,
-    FG_WHITE,
-    InteractiveStudioTUI,
-    RESET,
-    render_tube_bar,
-)
+from cli import deploy
 from lib.daemon_ipc import (
     DaemonIPCError,
     DaemonIPCServer,
     query_daemon_telemetry,
     send_daemon_command,
 )
-from lib.fx_registry import (
-    BUILTIN_PRESETS,
-    ConfigLoadError,
-    ModifierSpec,
-    OrchestratorEngine,
-    delete_custom_preset,
-    delete_playlist,
-    load_custom_presets,
-    load_playlists,
-    resolve_preset,
-    save_custom_preset,
-    save_playlist,
-)
-from lib.lan_engine import (
-    LoopbackPolicyError,
-    TransportConfig,
-    discover_multizone_fixtures,
-    encode_lifx_header,
-    resolve_transport,
-    safe_sendto,
-)
+
+_ENGINE_LOADED = False
+
+
+def _ensure_engine_imports():
+    """Lazily import fx_registry & lan_engine so fast `ctl`/`deploy stop` commands skip loading all 9 effects."""
+    global _ENGINE_LOADED
+    if _ENGINE_LOADED:
+        return
+    global BUILTIN_PRESETS, ConfigLoadError, ModifierSpec, OrchestratorEngine
+    global delete_custom_preset, delete_playlist, load_custom_presets, load_playlists
+    global resolve_preset, save_custom_preset, save_playlist
+    global LoopbackPolicyError, TransportConfig, discover_multizone_fixtures
+    global encode_lifx_header, resolve_transport, safe_sendto
+    from lib.fx_registry import (
+        BUILTIN_PRESETS,
+        ConfigLoadError,
+        ModifierSpec,
+        OrchestratorEngine,
+        delete_custom_preset,
+        delete_playlist,
+        load_custom_presets,
+        load_playlists,
+        resolve_preset,
+        save_custom_preset,
+        save_playlist,
+    )
+    from lib.lan_engine import (
+        LoopbackPolicyError,
+        TransportConfig,
+        discover_multizone_fixtures,
+        encode_lifx_header,
+        resolve_transport,
+        safe_sendto,
+    )
+    _ENGINE_LOADED = True
+
+RESET = "\x1b[0m"
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+FG_AMBER = "\x1b[38;2;245;176;86m"
+FG_CYAN = "\x1b[38;2;98;214;236m"
+FG_GREEN = "\x1b[38;2;114;232;152m"
+FG_MUTED = "\x1b[38;2;130;138;154m"
+FG_WHITE = "\x1b[38;2;238;241;246m"
 
 
 def _finite_float(raw: str) -> float:
@@ -104,7 +116,8 @@ def _add_modifier_args(parser: argparse.ArgumentParser, use_none_defaults: bool 
     )
 
 
-def _mods_from_args(args, base_mods: Optional[ModifierSpec] = None) -> ModifierSpec:
+def _mods_from_args(args, base_mods=None):
+    _ensure_engine_imports()
     d = base_mods.to_dict() if base_mods else ModifierSpec().to_dict()
     for field_name in ("brightness", "speed", "hue_shift", "sat_scale", "kelvin_offset", "flip_vertical", "mirror_horizontal"):
         val = getattr(args, field_name, None)
@@ -113,8 +126,9 @@ def _mods_from_args(args, base_mods: Optional[ModifierSpec] = None) -> ModifierS
     return ModifierSpec.from_dict(d)
 
 
-def _probe_fixture_zones_live(fixtures: list, transport: Optional[TransportConfig] = None) -> dict:
+def _probe_fixture_zones_live(fixtures: list, transport=None) -> dict:
     """Read live 24-zone HSBK snapshot directly from fixtures via GetExtendedColorZones (511)."""
+    _ensure_engine_imports()
     if not fixtures:
         return {}
     cfg = resolve_transport(transport)
@@ -190,6 +204,8 @@ def cmd_list(_args):
 
 
 def cmd_status(args):
+    from cli.tui import render_tube_bar
+
     print(f"{BOLD}{FG_AMBER}LIFX Lighting Studio — Live Status{RESET}\n")
 
     if not args.no_lan:
@@ -255,7 +271,7 @@ def cmd_status(args):
 
 
 def _run_foreground_engine(
-    engine: OrchestratorEngine,
+    engine,
     label: str,
     dry_run: bool,
     dry_seconds: float,
@@ -567,6 +583,8 @@ def cmd_deploy(args):
 
 
 def cmd_wizard(args):
+    from cli import wizard
+
     wizard.run_wizard(track=args.track, skip_lan_probe=args.no_lan)
 
 
@@ -594,11 +612,49 @@ def cmd_tui(args):
     elif args.playlist:
         engine.start_playlist(args.playlist)
 
+    from cli.tui import InteractiveStudioTUI
+
     tui = InteractiveStudioTUI(engine, external_streamers=external)
     tui.run()
 
 
+def _add_ctl_subcommands(ctl_sub):
+    c_stat = ctl_sub.add_parser("status", help="Query live daemon telemetry")
+    c_stat.add_argument("--json", dest="json_out", action="store_true", help="Print raw JSON response")
+
+    c_pre = ctl_sub.add_parser("preset", help="Hot-switch active preset with smooth cross-dissolve")
+    c_pre.add_argument("preset", help="Preset name (built-in or custom)")
+    c_pre.add_argument("--variant", default=None, help="Optional variant override")
+    c_pre.add_argument("--transition", type=_finite_float, default=3.5, help="Crossfade seconds (default: 3.5)")
+    c_pre.add_argument("--json", dest="json_out", action="store_true")
+
+    c_pl = ctl_sub.add_parser("playlist", help="Start a multi-cue playlist on the running daemon")
+    c_pl.add_argument("playlist", help="Playlist name")
+    c_pl.add_argument("--once", action="store_true", help="Play once instead of looping")
+    c_pl.add_argument("--json", dest="json_out", action="store_true")
+
+    for simple_cmd, simple_help in (
+        ("next-cue", "Advance to the next cue in the active playlist"),
+        ("prev-cue", "Rewind to the previous cue in the active playlist"),
+        ("pause", "Pause live frame rendering (freeze current frame)"),
+        ("resume", "Resume live frame rendering"),
+        ("toggle-pause", "Toggle paused state"),
+        ("reset", "Reset all live modifiers to defaults"),
+    ):
+        cp = ctl_sub.add_parser(simple_cmd, help=simple_help)
+        cp.add_argument("--json", dest="json_out", action="store_true")
+
+    c_var = ctl_sub.add_parser("cycle-variant", help="Cycle variant of active multi-variant preset")
+    c_var.add_argument("--transition", type=_finite_float, default=2.5, help="Crossfade seconds (default: 2.5)")
+    c_var.add_argument("--json", dest="json_out", action="store_true")
+
+    c_tune = ctl_sub.add_parser("tune", help="Hot-update live modifiers on the running daemon")
+    _add_modifier_args(c_tune, use_none_defaults=True, include_variant=False)
+    c_tune.add_argument("--json", dest="json_out", action="store_true")
+
+
 def build_parser() -> argparse.ArgumentParser:
+    _ensure_engine_imports()
     parser = argparse.ArgumentParser(
         prog="lifx-studio",
         description="Interactive CLI for deploying, modifying, and orchestrating LIFX Lighting Studio FX presets",
@@ -682,40 +738,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ctl / control (live daemon IPC control)
     p_ctl = sub.add_parser("ctl", aliases=["control"], help="Inspect or hot-control a running local studio daemon over Unix IPC")
     ctl_sub = p_ctl.add_subparsers(dest="action", required=True)
-
-    c_stat = ctl_sub.add_parser("status", help="Query live daemon telemetry")
-    c_stat.add_argument("--json", dest="json_out", action="store_true", help="Print raw JSON response")
-
-    c_pre = ctl_sub.add_parser("preset", help="Hot-switch active preset with smooth cross-dissolve")
-    c_pre.add_argument("preset", help="Preset name (built-in or custom)")
-    c_pre.add_argument("--variant", default=None, help="Optional variant override")
-    c_pre.add_argument("--transition", type=_finite_float, default=3.5, help="Crossfade seconds (default: 3.5)")
-    c_pre.add_argument("--json", dest="json_out", action="store_true")
-
-    c_pl = ctl_sub.add_parser("playlist", help="Start a multi-cue playlist on the running daemon")
-    c_pl.add_argument("playlist", help="Playlist name")
-    c_pl.add_argument("--once", action="store_true", help="Play once instead of looping")
-    c_pl.add_argument("--json", dest="json_out", action="store_true")
-
-    for simple_cmd, simple_help in (
-        ("next-cue", "Advance to the next cue in the active playlist"),
-        ("prev-cue", "Rewind to the previous cue in the active playlist"),
-        ("pause", "Pause live frame rendering (freeze current frame)"),
-        ("resume", "Resume live frame rendering"),
-        ("toggle-pause", "Toggle paused state"),
-        ("reset", "Reset all live modifiers to defaults"),
-    ):
-        cp = ctl_sub.add_parser(simple_cmd, help=simple_help)
-        cp.add_argument("--json", dest="json_out", action="store_true")
-
-    c_var = ctl_sub.add_parser("cycle-variant", help="Cycle variant of active multi-variant preset")
-    c_var.add_argument("--transition", type=_finite_float, default=2.5, help="Crossfade seconds (default: 2.5)")
-    c_var.add_argument("--json", dest="json_out", action="store_true")
-
-    c_tune = ctl_sub.add_parser("tune", help="Hot-update live modifiers on the running daemon")
-    _add_modifier_args(c_tune, use_none_defaults=True, include_variant=False)
-    c_tune.add_argument("--json", dest="json_out", action="store_true")
-
+    _add_ctl_subcommands(ctl_sub)
     p_ctl.set_defaults(func=cmd_ctl)
 
     # deploy
@@ -760,8 +783,35 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main():
+    argv = sys.argv[1:]
+    # Fast-path for IPC control and `deploy stop` (avoids importing all 9 effect modules)
+    if argv and argv[0] in ("ctl", "control"):
+        fast = argparse.ArgumentParser(prog=f"lifx-studio {argv[0]}")
+        ctl_sub = fast.add_subparsers(dest="action", required=True)
+        _add_ctl_subcommands(ctl_sub)
+        args = fast.parse_args(argv[1:])
+        try:
+            cmd_ctl(args)
+        except (ValueError, DaemonIPCError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            sys.exit(1)
+        return
+
+    if len(argv) >= 2 and argv[0] == "deploy" and argv[1] == "stop":
+        fast = argparse.ArgumentParser(prog="lifx-studio deploy stop")
+        fast.add_argument("--uninstall-agent", action="store_true", help="Also remove LaunchAgent plist file")
+        args = fast.parse_args(argv[2:])
+        args.action = "stop"
+        try:
+            cmd_deploy(args)
+        except (ValueError, DaemonIPCError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            sys.exit(1)
+        return
+
+    _ensure_engine_imports()
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if getattr(args, "func", None):
             args.func(args)

@@ -212,6 +212,8 @@ class AfterglowRenderer:
 
     def render_hsbk(self, elapsed: float, dt: float = 0.05, sim_dt: Optional[float] = None) -> list:
         """Synthesize one zone frame as float (hue_deg, sat_0_1, bri_0_1, kelvin) tuples."""
+        if dt <= 0.0 and self.damper.prev is not None:
+            return self.damper.smooth(self.damper.prev, dt)
         p = self.palette
         t_sim = elapsed * self.speed
         dt_eff = (dt * self.speed) if sim_dt is None else sim_dt
@@ -265,16 +267,25 @@ class AfterglowRenderer:
         wave_spatial_phase = two_pi * t_wave / (wave_period * 0.6)
 
         raw = []
-        for i in range(self.zone_count):
-            u = float(i) / denom if self.zone_count > 1 else 0.0
-            spatial = hue_span * math.sin(two_pi * u - wave_spatial_phase)
-            hue_t = clamp(drift + spatial + 0.35 * arc, 0.0, 1.0)
+        sin = math.sin
+        shimmer = self.shimmer
+        zc = self.zone_count
+        inv_denom = (1.0 / float(zc - 1)) if zc > 1 else 0.0
+        arc_bias = 0.35 * arc
+        for i in range(zc):
+            u = i * inv_denom
+            spatial = hue_span * sin(two_pi * u - wave_spatial_phase)
+            hue_t = drift + spatial + arc_bias
+            hue_t = 0.0 if hue_t < 0.0 else (1.0 if hue_t > 1.0 else hue_t)
             hue = (hue_a + dh_span * hue_t) % 360.0
 
             boost = swell.boost(i) if swell is not None else 0.0
-            level = clamp(breath + self.shimmer[i] + boost, 0.0, 1.0)
-            bri = clamp((bri_lo + bri_span * (level ** 1.4)) * bri_scale, 0.008, 0.92)
-            sat = clamp(sat_hi - sat_delta * level, 0.0, 1.0)
+            level = breath + shimmer[i] + boost
+            level = 0.0 if level < 0.0 else (1.0 if level > 1.0 else level)
+            bri = (bri_lo + bri_span * (level ** 1.4)) * bri_scale
+            bri = 0.008 if bri < 0.008 else (0.92 if bri > 0.92 else bri)
+            sat = sat_hi - sat_delta * level
+            sat = 0.0 if sat < 0.0 else (1.0 if sat > 1.0 else sat)
             raw.append((hue, sat, bri, kelvin))
 
         return self.damper.smooth(raw, dt)

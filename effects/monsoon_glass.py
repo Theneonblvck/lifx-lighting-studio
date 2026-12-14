@@ -170,6 +170,8 @@ class MonsoonGlassRenderer:
         return center_z, sigma, gain
 
     def render_hsbk(self, elapsed: float, dt: float, sim_dt: Optional[float] = None) -> list:
+        if dt <= 0.0 and self.damper.prev_hsbk is not None:
+            return self.damper.smooth(self.damper.prev_hsbk, dt)
         t = elapsed * self.speed
         dt_eff = (dt * self.speed) if sim_dt is None else sim_dt
 
@@ -179,27 +181,55 @@ class MonsoonGlassRenderer:
 
         cloud = self._distant_cloud_swell(t)
         raw = []
+        raw_append = raw.append
         n_minus_1 = float(max(1, self.zone_count - 1))
+        two_pi = 2.0 * math.pi
+        cos_fn = math.cos
+        sin_fn = math.sin
+        exp_fn = math.exp
+        top_phase = 0.22 if self.is_top else 0.0
+        t_33 = t / 33.0
+        t_185 = t / 18.5
+        bri_scale = self.brightness
+        inv_front_sq = -0.5 / (0.85 * 0.85)
+        inv_back_sq = -0.5 / (2.15 * 2.15)
+
+        active_beads = []
+        for b in self.beads:
+            u_b_age = b.age / b.life
+            if u_b_age < 0.0:
+                u_b_age = 0.0
+            elif u_b_age > 1.0:
+                u_b_age = 1.0
+            env = sin_fn(math.pi * u_b_age) ** 1.5
+            if env >= 0.01:
+                active_beads.append((b.pos, b.direction, env * b.intensity, sample_palette(BOKEH_STOPS, b.tone)))
 
         for z in range(self.zone_count):
             u = z / n_minus_1
             # Slow wind-blown rain curtain across wet glass
-            w1 = 0.5 + 0.5 * math.cos(2.0 * math.pi * (u * 1.15 - t / 33.0 + (0.22 if self.is_top else 0.0)))
-            w2 = 0.5 + 0.5 * math.sin(2.0 * math.pi * (u * 2.1 + t / 18.5))
-            bed_t = clamp(0.18 + 0.52 * w1 + 0.26 * w2)
+            w1 = 0.5 + 0.5 * cos_fn(two_pi * (u * 1.15 - t_33 + top_phase))
+            w2 = 0.5 + 0.5 * sin_fn(two_pi * (u * 2.1 + t_185))
+            bed_t = 0.18 + 0.52 * w1 + 0.26 * w2
             col = sample_palette(RAIN_CANOPY, bed_t)
 
             # Layer 2: Warm streetlamp bokeh droplets refracted through glass
             # Blend via a clean desaturated white/silver bridge so indigo -> amber never turns muddy green
             max_bead_w = 0.0
             best_bokeh = None
-            for bead in self.beads:
-                w = bead.contribution(z)
+            for b_pos, b_dir, b_amp, b_col in active_beads:
+                delta = (z - b_pos) * b_dir
+                if delta > 0.0:
+                    w = b_amp * exp_fn(delta * delta * inv_front_sq)
+                else:
+                    w = b_amp * exp_fn(delta * delta * inv_back_sq)
                 if w > max_bead_w:
                     max_bead_w = w
-                    best_bokeh = sample_palette(BOKEH_STOPS, bead.tone)
+                    best_bokeh = b_col
             if best_bokeh is not None and max_bead_w > 1e-4:
-                u_b = clamp(max_bead_w * 0.92)
+                u_b = max_bead_w * 0.92
+                if u_b > 1.0:
+                    u_b = 1.0
                 col = blend_bokeh_bridge(col, best_bokeh, u_b)
 
             # Layer 3: Soft distant sheet-cloud horizon veil
@@ -207,14 +237,20 @@ class MonsoonGlassRenderer:
                 c_z, c_sig, c_gain = cloud
                 d = abs(z - c_z)
                 if d <= c_sig * 3.0:
-                    spatial = math.exp(-0.5 * (d / c_sig) ** 2)
-                    cw = clamp(c_gain * spatial * 0.72)
+                    spatial = exp_fn(-0.5 * (d / c_sig) ** 2)
+                    cw = c_gain * spatial * 0.72
+                    if cw > 1.0:
+                        cw = 1.0
                     if cw > 0.008:
                         col = interp_hsbk(col, CLOUD_VEIL, cw, ease=True)
 
             h, s, b_val, k = col
-            b_val = clamp(b_val * self.brightness, 0.05, 0.86)
-            raw.append((h, s, b_val, k))
+            b_val = b_val * bri_scale
+            if b_val < 0.05:
+                b_val = 0.05
+            elif b_val > 0.86:
+                b_val = 0.86
+            raw_append((h, s, b_val, k))
 
         return self.damper.smooth(raw, dt)
 

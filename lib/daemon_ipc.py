@@ -16,11 +16,18 @@ import time
 from typing import Any, Dict, List, Optional
 
 from cli import deploy
-from lib.fx_registry import ConfigLoadError, ModifierSpec, OrchestratorEngine
 
 DEFAULT_CLIENT_TIMEOUT = 0.5
 DEFAULT_MAX_REQUEST_BYTES = 65536
-_VALID_MODIFIER_KEYS = frozenset(ModifierSpec().to_dict().keys())
+_VALID_MODIFIER_KEYS = frozenset((
+    "brightness",
+    "speed",
+    "hue_shift",
+    "sat_scale",
+    "kelvin_offset",
+    "flip_vertical",
+    "mirror_horizontal",
+))
 
 
 def _reject_non_finite_json(token: str):
@@ -60,7 +67,7 @@ class DaemonIPCServer:
 
     def __init__(
         self,
-        engine: OrchestratorEngine,
+        engine: Any,
         sock_path: Optional[str] = None,
         mode: str = "preset",
         target: str = "",
@@ -354,6 +361,8 @@ class DaemonIPCServer:
             self._client_sem.release()
 
     def _dispatch(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        from lib.fx_registry import ConfigLoadError, ModifierSpec
+
         cmd = str(req.get("cmd") or "").strip().lower()
         try:
             if cmd in ("status", "ping"):

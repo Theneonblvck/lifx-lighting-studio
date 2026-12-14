@@ -64,6 +64,8 @@ class StainedPrismRenderer:
         return r, g, b
 
     def render_hsbk(self, elapsed: float, dt: float, sim_dt: Optional[float] = None) -> list:
+        if dt <= 0.0 and self.damper.prev_hsbk is not None:
+            return self.damper.smooth(self.damper.prev_hsbk, dt)
         t = elapsed * self.speed
         # Diagonal parallax: sunlight enters from upper-left and slants toward lower-right
         parallax = -0.09 if self.is_top else 0.09

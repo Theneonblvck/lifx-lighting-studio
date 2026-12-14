@@ -480,8 +480,8 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
                         self.assertLessEqual(d["dk"], 35.0, f"Pair ({b_idx},{k_idx}) u={u} dK={d['dk']}")
                     prev = cur
 
-        # Full 30s MonsoonGlassRenderer continuity check (cached RGB avoids redundant hsv_to_rgb)
-        hsv_to_rgb = colorsys.hsv_to_rgb
+        # Full 30s MonsoonGlassRenderer continuity check (cached RGB via fast hsb_to_rgb)
+        hsb_to_rgb = lan_engine.hsb_to_rgb
         for role in ("bottom", "top"):
             r = monsoon_glass.MonsoonGlassRenderer(24, role, 0, 1.0, 1.0)
             prev_bri = None
@@ -489,7 +489,7 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
             for step_i in range(600):
                 cur = r.render_hsbk(step_i * 0.05, 0.05)
                 cur_bri = [z[2] for z in cur]
-                cur_rgb = [hsv_to_rgb((h % 360.0) / 360.0, s, b) for (h, s, b, _k) in cur]
+                cur_rgb = [hsb_to_rgb(h, s, b) for (h, s, b, _k) in cur]
                 if prev_bri is not None:
                     max_db = max(abs(b1 - b0) for b0, b1 in zip(prev_bri, cur_bri))
                     max_drgb = max(
@@ -504,7 +504,7 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
     def test_opt07_all_7_presets_and_variants_30s_continuity_and_bounds(self):
         if consume_pre_run(self):
             return
-        hsv_to_rgb = colorsys.hsv_to_rgb
+        hsb_to_rgb = lan_engine.hsb_to_rgb
         cases = [("solstice", v) for v in solstice.PALETTES.keys()] + [
             (k, None) for k in fx_registry.BUILTIN_PRESETS.keys() if k != "solstice"
         ]
@@ -521,19 +521,22 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
                     cur_bri = []
                     cur_rgb = []
                     for h, s, b, k in cur:
-                        self.assertTrue(0.0 <= h <= 360.0 and 0.0 <= s <= 1.0 and 0.0 <= b <= 1.0 and 1500.0 <= k <= 9000.0)
-                        if preset == "solstice":
-                            self.assertFalse(55.0 < h < 335.0, f"Non-warm solstice hue {h} in {variant}/{role}")
+                        if not (0.0 <= h <= 360.0 and 0.0 <= s <= 1.0 and 0.0 <= b <= 1.0 and 1500.0 <= k <= 9000.0):
+                            self.fail(f"{preset}/{variant}/{role} out-of-bounds HSBK {(h, s, b, k)}")
+                        if preset == "solstice" and 55.0 < h < 335.0:
+                            self.fail(f"Non-warm solstice hue {h} in {variant}/{role}")
                         cur_bri.append(b)
-                        cur_rgb.append(hsv_to_rgb((h % 360.0) / 360.0, s, b))
+                        cur_rgb.append(hsb_to_rgb(h, s, b))
                     if prev_bri is not None:
                         max_db = max(abs(b1 - b0) for b0, b1 in zip(prev_bri, cur_bri))
                         max_drgb = max(
                             math.sqrt((c1[0] - c0[0]) ** 2 + (c1[1] - c0[1]) ** 2 + (c1[2] - c0[2]) ** 2)
                             for c0, c1 in zip(prev_rgb, cur_rgb)
                         )
-                        self.assertLessEqual(max_db, 0.05, f"{preset}/{variant}/{role} dBri={max_db:.4f}")
-                        self.assertLessEqual(max_drgb, 0.08, f"{preset}/{variant}/{role} dRGB={max_drgb:.4f}")
+                        if max_db > 0.05:
+                            self.fail(f"{preset}/{variant}/{role} dBri={max_db:.4f}")
+                        if max_drgb > 0.08:
+                            self.fail(f"{preset}/{variant}/{role} dRGB={max_drgb:.4f}")
                     prev_bri = cur_bri
                     prev_rgb = cur_rgb
 

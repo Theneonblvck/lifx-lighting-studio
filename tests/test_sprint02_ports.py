@@ -10,6 +10,7 @@ import ast
 import colorsys
 import importlib.util
 import io
+import json
 import math
 import os
 import signal
@@ -19,13 +20,13 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from cli import deploy, tui, wizard
+from cli import deploy, studio_cli, tui, wizard
 from effects import afterglow, night_sky, studio as effects_studio
 from lib import fx_registry, lan_engine
 from tests.mock_lifx import MockLifxFixture, assert_valid_lifx_header
@@ -170,6 +171,8 @@ class TestSprint02ZeroDepAndCLI(unittest.TestCase):
     """Group A: Zero-dep discipline, import safety & CLI compatibility."""
 
     def test_dep01_zero_lifxlan_or_third_party_imports(self):
+        if consume_pre_run(self):
+            return
         files_to_check = [
             "effects/afterglow.py",
             "effects/night_sky.py",
@@ -217,79 +220,74 @@ class TestSprint02ZeroDepAndCLI(unittest.TestCase):
         if consume_pre_run(self):
             return
         base_env = os.environ.copy()
+        iso_batch_code = "\n".join([
+            "import io, json, os, runpy, sys",
+            "from contextlib import redirect_stdout",
+            "orig_path = list(sys.path)",
+            "tasks = json.loads(sys.argv[1])",
+            "outs = {}",
+            "for label, rel, args in tasks:",
+            "    sys.path[:] = list(orig_path)",
+            "    if rel is None:",
+            "        sys.path.insert(0, '.')",
+            "        import lib.lan_engine, lib.fx_registry, cli.studio_cli, cli.deploy, cli.tui, cli.wizard, effects.studio, effects.afterglow, effects.night_sky",
+            "        outs[label] = 'OK'",
+            "        continue",
+            "    sys.argv = [rel] + args",
+            "    buf = io.StringIO()",
+            "    try:",
+            "        with redirect_stdout(buf):",
+            "            runpy.run_path(os.path.abspath(rel), run_name='__main__')",
+            "    except SystemExit as exc:",
+            "        if exc.code not in (None, 0):",
+            "            raise",
+            "    outs[label] = buf.getvalue()",
+            "forbidden = {'lifxlan', 'yaml', 'numpy', 'sounddevice', 'rich', 'pytest'} & set(sys.modules)",
+            "assert not forbidden, f'Forbidden imports loaded: {forbidden}'",
+            "print('__ISO_JSON__:' + json.dumps(outs))",
+        ])
         specs = [
             (
-                "isolated_imports",
+                "iso_a",
                 [
-                    PYTHON,
-                    "-I",
-                    "-c",
-                    (
-                        "import sys; sys.path.insert(0, '.'); "
-                        "import lib.lan_engine, lib.fx_registry, cli.studio_cli, cli.deploy, "
-                        "cli.tui, cli.wizard, effects.studio, effects.afterglow, effects.night_sky"
-                    ),
+                    PYTHON, "-I", "-c", iso_batch_code,
+                    json.dumps([
+                        ["isolated_imports", None, []],
+                        ["ag_default", "effects/afterglow.py", ["--dry-run"]],
+                        ["ag_afterglow", "effects/afterglow.py", ["afterglow", "--fps", "6", "--dry-run"]],
+                    ]),
                 ],
                 base_env,
             ),
-            ("ag_default", [PYTHON, "-I", "effects/afterglow.py", "--dry-run"], base_env),
-            ("ag_afterglow", [PYTHON, "-I", "effects/afterglow.py", "afterglow", "--fps", "6", "--dry-run"], base_env),
-            ("ag_lowtide", [PYTHON, "-I", "effects/afterglow.py", "lowtide", "--fps", "6", "--dry-run"], base_env),
-            ("ag_bogus", [PYTHON, "effects/afterglow.py", "bogus", "--dry-run"], base_env),
-            ("ns_iso", [PYTHON, "-I", "effects/night_sky.py", "--fps", "6", "--dry-run"], base_env),
-            ("ns_hyphen_iso", [PYTHON, "-I", "effects/night-sky.py", "--fps", "6", "--dry-run"], base_env),
-            ("stu_ag_bogus", [PYTHON, "effects/studio.py", "afterglow", "--variant", "bogus", "--dry-run"], base_env),
-            ("stu_ns_bogus", [PYTHON, "effects/studio.py", "night_sky", "--variant", "bogus", "--dry-run"], base_env),
+            (
+                "iso_b",
+                [
+                    PYTHON, "-I", "-c", iso_batch_code,
+                    json.dumps([
+                        ["ag_lowtide", "effects/afterglow.py", ["lowtide", "--fps", "6", "--dry-run"]],
+                        ["ns_iso", "effects/night_sky.py", ["--fps", "6", "--dry-run"]],
+                        ["ns_hyphen_iso", "effects/night-sky.py", ["--fps", "6", "--dry-run"]],
+                    ]),
+                ],
+                base_env,
+            ),
         ]
-        # Launch isolated -I & error-path subprocesses concurrently, and overlap
-        # the in-process 5-variant main() dry-run checks while subprocesses run.
-        procs = []
         res = {}
-        try:
-            for label, argv, env in specs:
-                procs.append(
-                    (
-                        label,
-                        subprocess.Popen(
-                            argv,
-                            cwd=ROOT_DIR,
-                            env=env,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            text=True,
-                        ),
-                    )
-                )
+        res_lock = threading.Lock()
 
-            # Exercise all 5 afterglow variants + night_sky through both standalone CLIs via main()
-            orig_argv = list(sys.argv)
+        def _run_spec(label, argv, env):
+            p = subprocess.Popen(
+                argv,
+                cwd=ROOT_DIR,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
             try:
-                for v in afterglow.PALETTES:
-                    buf1 = io.StringIO()
-                    sys.argv = ["effects/afterglow.py", v, "--fps", "4", "--dry-run"]
-                    with redirect_stdout(buf1):
-                        afterglow.main()
-                    self.assertIn(f"[{v}]", buf1.getvalue())
-
-                    buf2 = io.StringIO()
-                    sys.argv = ["effects/studio.py", "afterglow", "--variant", v, "--fps", "4", "--dry-run"]
-                    with redirect_stdout(buf2):
-                        effects_studio.main()
-                    self.assertIn(f"[{v}]", buf2.getvalue())
-
-                buf3 = io.StringIO()
-                sys.argv = ["effects/studio.py", "night_sky", "--fps", "4", "--dry-run"]
-                with redirect_stdout(buf3):
-                    effects_studio.main()
-                self.assertIn("Night Sky", buf3.getvalue())
-            finally:
-                sys.argv = orig_argv
-
-            for label, p in procs:
                 out, err = p.communicate(timeout=25)
-                res[label] = (p.returncode, out, err)
-        finally:
-            for _label, p in procs:
+                rc = p.returncode
+            finally:
                 if p.poll() is None:
                     p.kill()
                     p.wait(timeout=3)
@@ -297,22 +295,65 @@ class TestSprint02ZeroDepAndCLI(unittest.TestCase):
                     p.stdout.close()
                 if p.stderr:
                     p.stderr.close()
+            with res_lock:
+                res[label] = (rc, out, err)
 
-        for ok_key in (
-            "isolated_imports",
-            "ag_default",
-            "ag_afterglow",
-            "ag_lowtide",
-            "ns_iso",
-            "ns_hyphen_iso",
-        ):
-            rc, out, err = res[ok_key]
-            self.assertEqual(rc, 0, f"{ok_key} failed (rc={rc}): out={out} err={err}")
+        threads = [threading.Thread(target=_run_spec, args=sp, daemon=True) for sp in specs]
+        for th in threads:
+            th.start()
 
-        self.assertIn("[afterglow]", res["ag_default"][1])
-        for bad_key in ("ag_bogus", "stu_ag_bogus", "stu_ns_bogus"):
-            rc, out, err = res[bad_key]
-            self.assertNotEqual(rc, 0, f"{bad_key} unexpectedly succeeded: out={out} err={err}")
+        # Exercise all 5 afterglow variants + night_sky + invalid-variant exits through main()
+        orig_argv = list(sys.argv)
+        try:
+            for v in afterglow.PALETTES:
+                buf1 = io.StringIO()
+                sys.argv = ["effects/afterglow.py", v, "--fps", "4", "--dry-run"]
+                with redirect_stdout(buf1):
+                    afterglow.main()
+                self.assertIn(f"[{v}]", buf1.getvalue())
+
+                buf2 = io.StringIO()
+                sys.argv = ["effects/studio.py", "afterglow", "--variant", v, "--fps", "4", "--dry-run"]
+                with redirect_stdout(buf2):
+                    effects_studio.main()
+                self.assertIn(f"[{v}]", buf2.getvalue())
+
+            buf3 = io.StringIO()
+            sys.argv = ["effects/studio.py", "night_sky", "--fps", "4", "--dry-run"]
+            with redirect_stdout(buf3):
+                effects_studio.main()
+            self.assertIn("Night Sky", buf3.getvalue())
+
+            for bad_fn, bad_argv in (
+                (afterglow.main, ["effects/afterglow.py", "bogus", "--dry-run"]),
+                (effects_studio.main, ["effects/studio.py", "afterglow", "--variant", "bogus", "--dry-run"]),
+                (effects_studio.main, ["effects/studio.py", "night_sky", "--variant", "bogus", "--dry-run"]),
+            ):
+                sys.argv = bad_argv
+                b_out, b_err = io.StringIO(), io.StringIO()
+                with redirect_stdout(b_out), redirect_stderr(b_err):
+                    with self.assertRaises(SystemExit) as cm:
+                        bad_fn()
+                self.assertNotIn(cm.exception.code, (None, 0), f"{bad_argv} unexpectedly succeeded")
+        finally:
+            sys.argv = orig_argv
+
+        for th in threads:
+            th.join(timeout=30.0)
+            self.assertFalse(th.is_alive(), "test_dep02_and_dep04 subprocess worker timed out")
+
+        merged_outs = {}
+        for batch_key in ("iso_a", "iso_b"):
+            rc, out, err = res[batch_key]
+            self.assertEqual(rc, 0, f"{batch_key} failed (rc={rc}): out={out} err={err}")
+            marker_line = next((ln for ln in reversed(out.splitlines()) if ln.startswith("__ISO_JSON__:")), None)
+            self.assertIsNotNone(marker_line, f"{batch_key} missing JSON summary")
+            merged_outs.update(json.loads(marker_line[len("__ISO_JSON__:"):]))
+
+        for ok_key in ("isolated_imports", "ag_default", "ag_afterglow", "ag_lowtide", "ns_iso", "ns_hyphen_iso"):
+            self.assertIn(ok_key, merged_outs)
+            self.assertTrue(merged_outs[ok_key].strip(), f"{ok_key} produced empty output")
+        self.assertIn("[afterglow]", merged_outs["ag_default"])
 
         # Verify studio.py propagates --brightness and --speed to afterglow & night_sky
         # while OrchestratorEngine does NOT double-apply them.
@@ -488,7 +529,7 @@ class TestSprint02AfterglowOptics(unittest.TestCase):
     def test_ag03_per_variant_palettes_smoothness_and_swell_lifecycle(self):
         if consume_pre_run(self):
             return
-        hsv_to_rgb = colorsys.hsv_to_rgb
+        hsb_to_rgb = lan_engine.hsb_to_rgb
         rep_frames = {v: [] for v in afterglow.PALETTES}
 
         for v in afterglow.PALETTES:
@@ -505,19 +546,22 @@ class TestSprint02AfterglowOptics(unittest.TestCase):
                     rep_frames[v].append(fb)
                 for frame in (fb, ft):
                     for h, s, b, k in frame:
-                        self.assertTrue(0.0 <= h <= 360.0 and 0.0 <= s <= 1.0 and 0.008 <= b <= 0.92 and 1500.0 <= k <= 9000.0)
+                        if not (0.0 <= h <= 360.0 and 0.0 <= s <= 1.0 and 0.008 <= b <= 0.92 and 1500.0 <= k <= 9000.0):
+                            self.fail(f"{v} out-of-bounds HSBK {(h, s, b, k)}")
                         if v == "afterglow":
-                            self.assertTrue(h >= 335.0 or h <= 45.0, f"afterglow non-warm hue {h:.1f}")
+                            if not (h >= 335.0 or h <= 45.0):
+                                self.fail(f"afterglow non-warm hue {h:.1f}")
                         elif v == "lowtide":
-                            self.assertTrue(165.0 <= h <= 285.0, f"lowtide hue out of arc: {h:.1f}")
+                            if not (165.0 <= h <= 285.0):
+                                self.fail(f"lowtide hue out of arc: {h:.1f}")
                         sat_sum += s
                         k_sum += k
                         n_samples += 1
 
                 cb_b = [z[2] for z in fb]
                 ct_b = [z[2] for z in ft]
-                cb_rgb = [hsv_to_rgb((z[0] % 360.0) / 360.0, z[1], z[2]) for z in fb]
-                ct_rgb = [hsv_to_rgb((z[0] % 360.0) / 360.0, z[1], z[2]) for z in ft]
+                cb_rgb = [hsb_to_rgb(z[0], z[1], z[2]) for z in fb]
+                ct_rgb = [hsb_to_rgb(z[0], z[1], z[2]) for z in ft]
                 if pb_b is not None:
                     max_db = max(
                         max(abs(a - b) for a, b in zip(cb_b, pb_b)),
@@ -527,8 +571,10 @@ class TestSprint02AfterglowOptics(unittest.TestCase):
                         max((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2 for a, b in zip(cb_rgb, pb_rgb)),
                         max((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2 for a, b in zip(ct_rgb, pt_rgb)),
                     )
-                    self.assertLessEqual(max_db, 0.04, f"{v} max_dBri={max_db:.5f}")
-                    self.assertLessEqual(max_dr_sq, 0.06 * 0.06, f"{v} max_dRGB={math.sqrt(max_dr_sq):.5f}")
+                    if max_db > 0.04:
+                        self.fail(f"{v} max_dBri={max_db:.5f}")
+                    if max_dr_sq > 0.06 * 0.06:
+                        self.fail(f"{v} max_dRGB={math.sqrt(max_dr_sq):.5f}")
                 pb_b, pt_b, pb_rgb, pt_rgb = cb_b, ct_b, cb_rgb, ct_rgb
 
             mean_sat = sat_sum / n_samples
@@ -730,7 +776,7 @@ class TestSprint02NightSkyOptics(unittest.TestCase):
     def test_ns02_zero_step_pops_and_zero_muddy_green_across_speeds(self):
         if consume_pre_run(self):
             return
-        hsv_to_rgb = colorsys.hsv_to_rgb
+        hsb_to_rgb = lan_engine.hsb_to_rgb
         for spd, bri_lim, rgb_lim in ((0.2, 0.05, 0.08), (1.0, 0.05, 0.08), (3.0, 0.10, 0.16)):
             bot = night_sky.NightSkyRenderer(24, "bottom", 0, speed=spd)
             top = night_sky.NightSkyRenderer(24, "top", 1, speed=spd)
@@ -741,13 +787,14 @@ class TestSprint02NightSkyOptics(unittest.TestCase):
                 ft = top.render_hsbk(t, 0.05)
                 for frame in (fb, ft):
                     for h, s, b, k in frame:
-                        self.assertTrue(0.0 <= h <= 360.0 and 0.0 <= s <= 1.0 and 0.0 <= b <= 1.0 and 1500.0 <= k <= 9000.0)
-                        if s > 0.05:
-                            self.assertFalse(65.0 < h < 175.0, f"Muddy green hue={h:.1f} sat={s:.2f} spd={spd}")
+                        if not (0.0 <= h <= 360.0 and 0.0 <= s <= 1.0 and 0.0 <= b <= 1.0 and 1500.0 <= k <= 9000.0):
+                            self.fail(f"night_sky out-of-bounds HSBK {(h, s, b, k)}")
+                        if s > 0.05 and 65.0 < h < 175.0:
+                            self.fail(f"Muddy green hue={h:.1f} sat={s:.2f} spd={spd}")
                 cb_b = [z[2] for z in fb]
                 ct_b = [z[2] for z in ft]
-                cb_rgb = [hsv_to_rgb((z[0] % 360.0) / 360.0, z[1], z[2]) for z in fb]
-                ct_rgb = [hsv_to_rgb((z[0] % 360.0) / 360.0, z[1], z[2]) for z in ft]
+                cb_rgb = [hsb_to_rgb(z[0], z[1], z[2]) for z in fb]
+                ct_rgb = [hsb_to_rgb(z[0], z[1], z[2]) for z in ft]
                 if pb_b is not None:
                     max_db = max(
                         max(abs(a - b) for a, b in zip(cb_b, pb_b)),
@@ -757,8 +804,10 @@ class TestSprint02NightSkyOptics(unittest.TestCase):
                         max((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2 for a, b in zip(cb_rgb, pb_rgb)),
                         max((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2 for a, b in zip(ct_rgb, pt_rgb)),
                     )
-                    self.assertLessEqual(max_db, bri_lim, f"night_sky spd={spd} dBri={max_db:.5f}")
-                    self.assertLessEqual(max_dr_sq, rgb_lim * rgb_lim, f"night_sky spd={spd} dRGB={math.sqrt(max_dr_sq):.5f}")
+                    if max_db > bri_lim:
+                        self.fail(f"night_sky spd={spd} dBri={max_db:.5f}")
+                    if max_dr_sq > rgb_lim * rgb_lim:
+                        self.fail(f"night_sky spd={spd} dRGB={math.sqrt(max_dr_sq):.5f}")
                 pb_b, pt_b, pb_rgb, pt_rgb = cb_b, ct_b, cb_rgb, ct_rgb
 
     def test_ns03_pause_freeze_wall_dt_damping_and_crossfade(self):
@@ -849,124 +898,113 @@ class TestSprint02StudioIntegrationAndLoopbackWire(unittest.TestCase):
     def test_int01_int02_int03_int04_full_studio_integration(self):
         if consume_pre_run(self):
             return
-        # Launch concurrent studio_cli subprocesses first so they overlap with in-process checks
-        env = os.environ.copy()
-        env["LIFX_LOOPBACK_ONLY"] = "1"
+        # Run read-only studio_cli checks in-process (same parser/handlers, zero extra forks)
         cli_specs = [
-            ("cli_list", [PYTHON, "cli/studio_cli.py", "list"], env),
-            ("cli_play_ag", [PYTHON, "cli/studio_cli.py", "play", "afterglow", "--variant", "lowtide", "--dry-run", "--dry-seconds", "4"], env),
-            ("cli_play_ns", [PYTHON, "cli/studio_cli.py", "play", "night_sky", "--dry-run", "--dry-seconds", "4"], env),
-            ("cli_dep_daemon", [PYTHON, "cli/studio_cli.py", "deploy", "daemon", "afterglow", "--variant", "velvet", "--dry-run"], env),
-            ("cli_dep_agent", [PYTHON, "cli/studio_cli.py", "deploy", "launchagent", "night_sky", "--dry-run"], env),
+            ("cli_list", ["list"]),
+            ("cli_play_ag", ["play", "afterglow", "--variant", "lowtide", "--dry-run", "--dry-seconds", "4"]),
+            ("cli_play_ns", ["play", "night_sky", "--dry-run", "--dry-seconds", "4"]),
+            ("cli_dep_daemon", ["deploy", "daemon", "afterglow", "--variant", "velvet", "--dry-run"]),
+            ("cli_dep_agent", ["deploy", "launchagent", "night_sky", "--dry-run"]),
         ]
-        cli_procs = []
+        res = {}
+        orig_argv = list(sys.argv)
+        old_lb = os.environ.get("LIFX_LOOPBACK_ONLY")
+        os.environ["LIFX_LOOPBACK_ONLY"] = "1"
         try:
-            for label, argv, p_env in cli_specs:
-                cli_procs.append(
-                    (
-                        label,
-                        subprocess.Popen(
-                            argv,
-                            cwd=ROOT_DIR,
-                            env=p_env,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            text=True,
-                        ),
-                    )
-                )
-
-            # S2-INT-01: 9 built-in presets + 5-variant cycle_variant
-            keys = list(fx_registry.BUILTIN_PRESETS.keys())
-            self.assertEqual(len(keys), 9)
-            self.assertIn("afterglow", keys)
-            self.assertIn("night_sky", keys)
-            self.assertEqual(
-                fx_registry.BUILTIN_PRESETS["afterglow"]["variants"],
-                ["afterglow", "velvet", "candlelight", "noir", "lowtide"],
-            )
-            self.assertEqual(fx_registry.BUILTIN_PRESETS["afterglow"]["default_variant"], "afterglow")
-            self.assertEqual(fx_registry.BUILTIN_PRESETS["night_sky"]["variants"], [])
-
-            eng = fx_registry.OrchestratorEngine(fps=20.0, live=False, transport=_loopback_cfg())
-            eng.load_preset("afterglow", variant="afterglow", transition_sec=0.0)
-            seen_cycle = [eng.active_slot.variant]
-            for _ in range(5):
-                seen_cycle.append(eng.cycle_variant(transition_sec=0.0))
-            self.assertEqual(seen_cycle, ["afterglow", "velvet", "candlelight", "noir", "lowtide", "afterglow"])
-
-            # S2-INT-02: deploy.STREAMER_SIGNATURES
-            self.assertIn("effects/afterglow.py", deploy.STREAMER_SIGNATURES)
-            self.assertIn("effects/night_sky.py", deploy.STREAMER_SIGNATURES)
-            self.assertIn("effects/night-sky.py", deploy.STREAMER_SIGNATURES)
-
-            # S2-INT-03: TUI 9-preset catalog, footer hint, and real handle_key("8")/("9") dispatch
-            ui_state = tui.StudioUIState()
-            builtins = [it for it in ui_state.catalog_items() if it["kind"] == "builtin"]
-            self.assertEqual(len(builtins), 9)
-            self.assertEqual([it["hotkey"] for it in builtins], [str(i) for i in range(1, 10)])
-            self.assertEqual(builtins[7]["name"], "afterglow")
-            self.assertEqual(builtins[8]["name"], "night_sky")
-
-            eng_tui = fx_registry.OrchestratorEngine(fps=20.0, live=False, transport=_loopback_cfg())
-            eng_tui.step_frame(0.05)
-            frame = tui.render_dashboard_frame(eng_tui.get_snapshot(), ui_state, 108, 30)
-            self.assertIn("1-9 Jump", frame)
-            self.assertIn("afterglow", frame)
-            self.assertIn("night_sky", frame)
-
-            controller = tui.InteractiveStudioTUI(eng_tui)
-            self.assertTrue(controller.handle_key("8"))
-            self.assertEqual(eng_tui.get_snapshot()["preset"], "afterglow")
-            self.assertTrue(controller.handle_key("9"))
-            self.assertEqual(eng_tui.get_snapshot()["preset"], "night_sky")
-            self.assertFalse(controller.handle_key("q"))
-
-            # S2-INT-04: wizard MOOD_MAP, MOOD_OPTIONS, STARTER_ARCS, swatches & midnight arc stepping
-            option_keys = [opt[0] for opt in wizard.MOOD_OPTIONS]
-            self.assertEqual(set(option_keys), set(wizard.MOOD_MAP.keys()))
-            for required_mood in ("afterglow", "overnight", "starlight"):
-                self.assertIn(required_mood, wizard.MOOD_MAP)
-                self.assertIn(required_mood, option_keys)
-            for mood_key, (base_p, var_p, _desc) in wizard.MOOD_MAP.items():
-                resolved_base, resolved_var, _mods, _meta = fx_registry.resolve_preset(base_p, variant_override=var_p)
-                self.assertEqual(resolved_base, base_p, f"Mood '{mood_key}' failed resolve")
-                self.assertEqual(resolved_var, var_p)
-
-            self.assertIn("midnight", wizard.STARTER_ARCS)
-            for arc_key, (_lbl, cues) in wizard.STARTER_ARCS.items():
-                for cue in cues:
-                    fx_registry.resolve_preset(cue["preset"], variant_override=cue.get("variant"))
-
-            eng_arc = fx_registry.OrchestratorEngine(fps=20.0, live=False, transport=_loopback_cfg())
-            for cue in wizard.STARTER_ARCS["midnight"][1]:
-                eng_arc.load_preset(cue["preset"], variant=cue.get("variant"), transition_sec=1.0)
-                for _ in range(5):
-                    frames = eng_arc.step_frame(0.05)
-                    self.assertEqual(len(frames), 2)
-
-            for p in keys:
-                sw = wizard.mini_swatch(p, variant=fx_registry.BUILTIN_PRESETS[p]["default_variant"])
-                self.assertIn("\x1b[38;2;", sw)
-            for v in afterglow.PALETTES:
-                snaps = wizard.synthesize_preview_snapshots("afterglow", variant=v, sample_times=(2.0,))
-                self.assertEqual(len(snaps), 1)
-                self.assertEqual(len(snaps[0][1]), 24)
-                self.assertEqual(len(snaps[0][2]), 24)
-
-            res = {}
-            for label, proc in cli_procs:
-                out, err = proc.communicate(timeout=20)
-                res[label] = (proc.returncode, out, err)
+            for label, argv in cli_specs:
+                sys.argv = ["cli/studio_cli.py"] + argv
+                buf_o, buf_e = io.StringIO(), io.StringIO()
+                rc = 0
+                try:
+                    with redirect_stdout(buf_o), redirect_stderr(buf_e):
+                        studio_cli.main()
+                except SystemExit as exc:
+                    rc = 0 if exc.code in (None, 0) else (exc.code if isinstance(exc.code, int) else 1)
+                res[label] = (rc, buf_o.getvalue(), buf_e.getvalue())
         finally:
-            for _label, proc in cli_procs:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=3)
-                if proc.stdout:
-                    proc.stdout.close()
-                if proc.stderr:
-                    proc.stderr.close()
+            sys.argv = orig_argv
+            if old_lb is None:
+                os.environ.pop("LIFX_LOOPBACK_ONLY", None)
+            else:
+                os.environ["LIFX_LOOPBACK_ONLY"] = old_lb
+
+        # S2-INT-01: 9 built-in presets + 5-variant cycle_variant
+        keys = list(fx_registry.BUILTIN_PRESETS.keys())
+        self.assertEqual(len(keys), 9)
+        self.assertIn("afterglow", keys)
+        self.assertIn("night_sky", keys)
+        self.assertEqual(
+            fx_registry.BUILTIN_PRESETS["afterglow"]["variants"],
+            ["afterglow", "velvet", "candlelight", "noir", "lowtide"],
+        )
+        self.assertEqual(fx_registry.BUILTIN_PRESETS["afterglow"]["default_variant"], "afterglow")
+        self.assertEqual(fx_registry.BUILTIN_PRESETS["night_sky"]["variants"], [])
+
+        eng = fx_registry.OrchestratorEngine(fps=20.0, live=False, transport=_loopback_cfg())
+        eng.load_preset("afterglow", variant="afterglow", transition_sec=0.0)
+        seen_cycle = [eng.active_slot.variant]
+        for _ in range(5):
+            seen_cycle.append(eng.cycle_variant(transition_sec=0.0))
+        self.assertEqual(seen_cycle, ["afterglow", "velvet", "candlelight", "noir", "lowtide", "afterglow"])
+
+        # S2-INT-02: deploy.STREAMER_SIGNATURES
+        self.assertIn("effects/afterglow.py", deploy.STREAMER_SIGNATURES)
+        self.assertIn("effects/night_sky.py", deploy.STREAMER_SIGNATURES)
+        self.assertIn("effects/night-sky.py", deploy.STREAMER_SIGNATURES)
+
+        # S2-INT-03: TUI 9-preset catalog, footer hint, and real handle_key("8")/("9") dispatch
+        ui_state = tui.StudioUIState()
+        builtins = [it for it in ui_state.catalog_items() if it["kind"] == "builtin"]
+        self.assertEqual(len(builtins), 9)
+        self.assertEqual([it["hotkey"] for it in builtins], [str(i) for i in range(1, 10)])
+        self.assertEqual(builtins[7]["name"], "afterglow")
+        self.assertEqual(builtins[8]["name"], "night_sky")
+
+        eng_tui = fx_registry.OrchestratorEngine(fps=20.0, live=False, transport=_loopback_cfg())
+        eng_tui.step_frame(0.05)
+        frame = tui.render_dashboard_frame(eng_tui.get_snapshot(), ui_state, 108, 30)
+        self.assertIn("1-9 Jump", frame)
+        self.assertIn("afterglow", frame)
+        self.assertIn("night_sky", frame)
+
+        controller = tui.InteractiveStudioTUI(eng_tui)
+        self.assertTrue(controller.handle_key("8"))
+        self.assertEqual(eng_tui.get_snapshot()["preset"], "afterglow")
+        self.assertTrue(controller.handle_key("9"))
+        self.assertEqual(eng_tui.get_snapshot()["preset"], "night_sky")
+        self.assertFalse(controller.handle_key("q"))
+
+        # S2-INT-04: wizard MOOD_MAP, MOOD_OPTIONS, STARTER_ARCS, swatches & midnight arc stepping
+        option_keys = [opt[0] for opt in wizard.MOOD_OPTIONS]
+        self.assertEqual(set(option_keys), set(wizard.MOOD_MAP.keys()))
+        for required_mood in ("afterglow", "overnight", "starlight"):
+            self.assertIn(required_mood, wizard.MOOD_MAP)
+            self.assertIn(required_mood, option_keys)
+        for mood_key, (base_p, var_p, _desc) in wizard.MOOD_MAP.items():
+            resolved_base, resolved_var, _mods, _meta = fx_registry.resolve_preset(base_p, variant_override=var_p)
+            self.assertEqual(resolved_base, base_p, f"Mood '{mood_key}' failed resolve")
+            self.assertEqual(resolved_var, var_p)
+
+        self.assertIn("midnight", wizard.STARTER_ARCS)
+        for arc_key, (_lbl, cues) in wizard.STARTER_ARCS.items():
+            for cue in cues:
+                fx_registry.resolve_preset(cue["preset"], variant_override=cue.get("variant"))
+
+        eng_arc = fx_registry.OrchestratorEngine(fps=20.0, live=False, transport=_loopback_cfg())
+        for cue in wizard.STARTER_ARCS["midnight"][1]:
+            eng_arc.load_preset(cue["preset"], variant=cue.get("variant"), transition_sec=1.0)
+            for _ in range(5):
+                frames = eng_arc.step_frame(0.05)
+                self.assertEqual(len(frames), 2)
+
+        for p in keys:
+            sw = wizard.mini_swatch(p, variant=fx_registry.BUILTIN_PRESETS[p]["default_variant"])
+            self.assertIn("\x1b[38;2;", sw)
+        for v in afterglow.PALETTES:
+            snaps = wizard.synthesize_preview_snapshots("afterglow", variant=v, sample_times=(2.0,))
+            self.assertEqual(len(snaps), 1)
+            self.assertEqual(len(snaps[0][1]), 24)
+            self.assertEqual(len(snaps[0][2]), 24)
 
         for k, (rc, out, err) in res.items():
             self.assertEqual(rc, 0, f"{k} failed (rc={rc}): out={out} err={err}")

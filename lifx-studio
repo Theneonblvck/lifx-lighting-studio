@@ -1,10 +1,17 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 SOURCE="${BASH_SOURCE[0]}"
-while [ -L "$SOURCE" ]; do
-  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
-  SOURCE="$(readlink "$SOURCE")"
-  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
-done
-SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+if [ -L "$SOURCE" ]; then
+  while [ -L "$SOURCE" ]; do
+    DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+  done
+  SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+else
+  case "$SOURCE" in
+    */*) SCRIPT_DIR="${SOURCE%/*}" ;;
+    *) SCRIPT_DIR="." ;;
+  esac
+fi
 exec /usr/bin/python3 -u "${SCRIPT_DIR}/cli/studio_cli.py" "$@"

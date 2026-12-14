@@ -19,7 +19,7 @@ import threading
 import time
 import unittest
 import warnings
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
@@ -291,33 +291,32 @@ class TestSprint01ConfigAndConsolidation(unittest.TestCase):
         self.assertEqual(len(f_lan), 24)
         self.assertIsInstance(f_lan[0][0], int)
 
-        # studio.py --list & variant validation (spawned concurrently for speed)
-        p_list = subprocess.Popen(
-            [PYTHON, os.path.join(ROOT_DIR, "effects/studio.py"), "--list"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        p_bad_sol = subprocess.Popen(
-            [PYTHON, os.path.join(ROOT_DIR, "effects/studio.py"), "solstice", "--variant", "bogus", "--dry-run"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        p_bad_bio = subprocess.Popen(
-            [PYTHON, os.path.join(ROOT_DIR, "effects/studio.py"), "bioluminescence", "--variant", "bogus", "--dry-run"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        list_out, _ = p_list.communicate(timeout=10)
-        p_bad_sol.communicate(timeout=10)
-        p_bad_bio.communicate(timeout=10)
-        self.assertEqual(p_list.returncode, 0)
-        for key in fx_registry.BUILTIN_PRESETS:
-            self.assertIn(key, list_out)
-        self.assertNotEqual(p_bad_sol.returncode, 0)
-        self.assertNotEqual(p_bad_bio.returncode, 0)
+        # studio.py --list & variant validation via effects_studio.main() (same parser/handlers, zero extra forks)
+        orig_argv = list(sys.argv)
+        try:
+            buf_list = io.StringIO()
+            sys.argv = ["effects/studio.py", "--list"]
+            with redirect_stdout(buf_list):
+                try:
+                    effects_studio.main()
+                except SystemExit as exc:
+                    self.assertIn(exc.code, (None, 0))
+            list_out = buf_list.getvalue()
+            for key in fx_registry.BUILTIN_PRESETS:
+                self.assertIn(key, list_out)
+
+            for bad_argv in (
+                ["effects/studio.py", "solstice", "--variant", "bogus", "--dry-run"],
+                ["effects/studio.py", "bioluminescence", "--variant", "bogus", "--dry-run"],
+            ):
+                sys.argv = bad_argv
+                bo, be = io.StringIO(), io.StringIO()
+                with redirect_stdout(bo), redirect_stderr(be):
+                    with self.assertRaises(SystemExit) as cm:
+                        effects_studio.main()
+                self.assertNotIn(cm.exception.code, (None, 0))
+        finally:
+            sys.argv = orig_argv
 
         # Verify --brightness and --speed propagate in effects/studio.py including solstice
         _title, _desc, _fade, factory = effects_studio.build_renderer_factory("solstice", variant="golden_hour")

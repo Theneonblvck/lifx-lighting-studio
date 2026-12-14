@@ -480,20 +480,51 @@ def sample_palette(stops, t: float):
     return (hue, sat, bri, kelvin)
 
 
+_hsv_to_rgb = colorsys.hsv_to_rgb
+_rgb_to_hsv = colorsys.rgb_to_hsv
+
+
 def hsb_to_rgb(h_deg: float, s: float, b: float):
     """Convert HSB (hue 0..360, s 0..1, b 0..1) to linear-ish RGB tuple in [0, 1]."""
-    return colorsys.hsv_to_rgb((h_deg % 360.0) / 360.0, clamp(s), clamp(b))
+    sc = 0.0 if s < 0.0 else (1.0 if s > 1.0 else s)
+    bc = 0.0 if b < 0.0 else (1.0 if b > 1.0 else b)
+    if sc == 0.0:
+        return (bc, bc, bc)
+    hf = (h_deg % 360.0) / 60.0
+    i = int(hf)
+    f = hf - i
+    p = bc * (1.0 - sc)
+    q = bc * (1.0 - sc * f)
+    t = bc * (1.0 - sc * (1.0 - f))
+    i %= 6
+    if i == 0:
+        return (bc, t, p)
+    if i == 1:
+        return (q, bc, p)
+    if i == 2:
+        return (p, bc, t)
+    if i == 3:
+        return (p, q, bc)
+    if i == 4:
+        return (t, p, bc)
+    return (bc, p, q)
 
 
 def rgb_to_hsbk(r: float, g: float, b: float, kelvin: float = 3500.0):
     """Convert RGB in [0, 1] to (hue_deg, sat_0_1, bri_0_1, kelvin)."""
-    h, s, v = colorsys.rgb_to_hsv(clamp(r), clamp(g), clamp(b))
-    return (h * 360.0, clamp(s), clamp(v), clamp(kelvin, 1500.0, 9000.0))
+    rc = 0.0 if r < 0.0 else (1.0 if r > 1.0 else r)
+    gc = 0.0 if g < 0.0 else (1.0 if g > 1.0 else g)
+    bc = 0.0 if b < 0.0 else (1.0 if b > 1.0 else b)
+    h, s, v = _rgb_to_hsv(rc, gc, bc)
+    sc = 0.0 if s < 0.0 else (1.0 if s > 1.0 else s)
+    vc = 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+    kc = 1500.0 if kelvin < 1500.0 else (9000.0 if kelvin > 9000.0 else kelvin)
+    return (h * 360.0, sc, vc, kc)
 
 
 def screen_blend_hsbk(base, layer, weight: float):
     """Optical screen-like additive blend in RGB space, preserving vividness on crossings."""
-    w = clamp(weight)
+    w = 0.0 if weight < 0.0 else (1.0 if weight > 1.0 else weight)
     if w <= 1e-4:
         return base
     r0, g0, b0 = hsb_to_rgb(base[0], base[1], base[2])
@@ -509,12 +540,21 @@ def screen_blend_hsbk(base, layer, weight: float):
 def to_lan_hsbk(hsbk) -> list:
     """Convert (hue_deg, sat_0_1, bri_0_1, kelvin) to LIFX LAN 16-bit HSBK ints."""
     h, s, b, k = hsbk
-    return [
-        max(0, min(65535, int(round(((h % 360.0) / 360.0) * 65535.0)))),
-        max(0, min(65535, int(round(clamp(s) * 65535.0)))),
-        max(0, min(65535, int(round(clamp(b) * 65535.0)))),
-        max(1500, min(9000, int(round(k)))),
-    ]
+    hi = int(((h % 360.0) * (65535.0 / 360.0)) + 0.5)
+    if hi < 0:
+        hi = 0
+    elif hi > 65535:
+        hi = 65535
+    sc = 0.0 if s < 0.0 else (1.0 if s > 1.0 else s)
+    si = int(sc * 65535.0 + 0.5)
+    bc = 0.0 if b < 0.0 else (1.0 if b > 1.0 else b)
+    bi = int(bc * 65535.0 + 0.5)
+    ki = int(round(k))
+    if ki < 1500:
+        ki = 1500
+    elif ki > 9000:
+        ki = 9000
+    return [hi, si, bi, ki]
 
 
 class ZoneDamper:
@@ -564,23 +604,81 @@ class RGBZoneDamper:
         self.prev_hsbk = None
 
     def smooth(self, raw_zones: list, dt: float) -> list:
-        if self.prev_rgbk is None or self.prev_hsbk is None or len(self.prev_rgbk) != len(raw_zones):
-            self.prev_rgbk = [(*hsb_to_rgb(h, s, b), k) for (h, s, b, k) in raw_zones]
+        prev_rgbk = self.prev_rgbk
+        prev_hsbk = self.prev_hsbk
+        hsv_to_rgb = _hsv_to_rgb
+        rgb_to_hsv = _rgb_to_hsv
+        if prev_rgbk is None or prev_hsbk is None or len(prev_rgbk) != len(raw_zones):
+            init_rgbk = []
+            for h, s, b, k in raw_zones:
+                sc = 0.0 if s < 0.0 else (1.0 if s > 1.0 else s)
+                bc = 0.0 if b < 0.0 else (1.0 if b > 1.0 else b)
+                r, g, bl = hsv_to_rgb((h % 360.0) / 360.0, sc, bc)
+                init_rgbk.append((r, g, bl, k))
+            self.prev_rgbk = init_rgbk
             self.prev_hsbk = list(raw_zones)
             return list(raw_zones)
         if dt <= 0.0:
-            return list(self.prev_hsbk)
-        cur = [(*hsb_to_rgb(h, s, b), k) for (h, s, b, k) in raw_zones]
-        alpha = 1.0 - math.exp(-max(0.001, dt) / self.tau)
+            return list(prev_hsbk)
+        alpha = 1.0 - math.exp(-(0.001 if dt < 0.001 else dt) / self.tau)
         nxt = []
         out = []
-        for (r0, g0, b0, k0), (r1, g1, b1, k1) in zip(self.prev_rgbk, cur):
+        nxt_append = nxt.append
+        out_append = out.append
+        for (r0, g0, b0, k0), (h1, s1, b1, k1) in zip(prev_rgbk, raw_zones):
+            sc1 = 0.0 if s1 < 0.0 else (1.0 if s1 > 1.0 else s1)
+            bc1 = 0.0 if b1 < 0.0 else (1.0 if b1 > 1.0 else b1)
+            if sc1 == 0.0:
+                r1 = g1 = bl1 = bc1
+            else:
+                hf = ((h1 % 360.0) / 60.0)
+                ii = int(hf)
+                ff = hf - ii
+                pp = bc1 * (1.0 - sc1)
+                qq = bc1 * (1.0 - sc1 * ff)
+                tt = bc1 * (1.0 - sc1 * (1.0 - ff))
+                ii %= 6
+                if ii == 0:
+                    r1, g1, bl1 = bc1, tt, pp
+                elif ii == 1:
+                    r1, g1, bl1 = qq, bc1, pp
+                elif ii == 2:
+                    r1, g1, bl1 = pp, bc1, tt
+                elif ii == 3:
+                    r1, g1, bl1 = pp, qq, bc1
+                elif ii == 4:
+                    r1, g1, bl1 = tt, pp, bc1
+                else:
+                    r1, g1, bl1 = bc1, pp, qq
             r = r0 + (r1 - r0) * alpha
             g = g0 + (g1 - g0) * alpha
-            b = b0 + (b1 - b0) * alpha
+            b = b0 + (bl1 - b0) * alpha
             k = k0 + (k1 - k0) * alpha
-            nxt.append((r, g, b, k))
-            out.append(rgb_to_hsbk(r, g, b, k))
+            nxt_append((r, g, b, k))
+            rc = 0.0 if r < 0.0 else (1.0 if r > 1.0 else r)
+            gc = 0.0 if g < 0.0 else (1.0 if g > 1.0 else g)
+            bc = 0.0 if b < 0.0 else (1.0 if b > 1.0 else b)
+            mx = rc if rc >= gc else gc
+            if bc > mx:
+                mx = bc
+            mn = rc if rc <= gc else gc
+            if bc < mn:
+                mn = bc
+            if mn == mx:
+                hh = 0.0
+                ss = 0.0
+            else:
+                df = mx - mn
+                ss = df / mx
+                if rc == mx:
+                    hh = (gc - bc) / df
+                elif gc == mx:
+                    hh = 2.0 + (bc - rc) / df
+                else:
+                    hh = 4.0 + (rc - gc) / df
+                hh = (hh * 60.0) % 360.0
+            kc = 1500.0 if k < 1500.0 else (9000.0 if k > 9000.0 else k)
+            out_append((hh, ss, mx, kc))
         self.prev_rgbk = nxt
         self.prev_hsbk = out
         return out

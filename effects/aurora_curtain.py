@@ -85,6 +85,8 @@ class AuroraCurtainRenderer:
         return clamp(curtain, 0.0, 1.0), fold_focus
 
     def render_hsbk(self, elapsed: float, dt: float, sim_dt: Optional[float] = None) -> list:
+        if dt <= 0.0 and self.damper.prev is not None:
+            return self.damper.smooth(self.damper.prev, dt)
         t_shared = elapsed * self.speed
         # Upper corona trails lower curtain continuously in time and shears subtly in space
         t_alt = t_shared - (1.7 if self.is_top else 0.0)

@@ -43,6 +43,8 @@ class ZenTideRenderer:
         self.damper = ZoneDamper(self.zone_count, tau=0.26)
 
     def render_hsbk(self, elapsed: float, dt: float, sim_dt: Optional[float] = None) -> list:
+        if dt <= 0.0 and self.damper.prev is not None:
+            return self.damper.smooth(self.damper.prev, dt)
         t = elapsed * self.speed
 
         # Glacial 96-second horizontal color-temperature seesaw (-1 .. +1)

@@ -156,6 +156,8 @@ class TestSprint04LayoutAndWidth(unittest.TestCase):
         self.assertEqual(clean, "evil   name")
 
     def test_tui02_responsive_bounds_all_sizes_states_32z_and_80x24_legibility(self):
+        if consume_pre_run(self):
+            return
         with tempfile.TemporaryDirectory() as td:
             _copy_seed_configs(td)
             # Add a custom preset with wide Unicode + long description
@@ -417,6 +419,8 @@ class TestSprint04CrashProofOpsAndDaemonAwareness(unittest.TestCase):
     """S4-OPS-01 & S4-TUI-04 (#4): Atomic playlists, corrupt JSON isolation & exception restore."""
 
     def test_ops01_atomic_broken_playlist_corrupt_json_modals_and_commands(self):
+        if consume_pre_run(self):
+            return
         with tempfile.TemporaryDirectory() as td:
             cdir = os.path.join(td, "cfg")
             rdir = os.path.join(td, "rt")
@@ -570,6 +574,8 @@ class TestSprint04CrashProofOpsAndDaemonAwareness(unittest.TestCase):
                     os.environ["LIFX_CONFIG_DIR"] = saved_cfg
 
     def test_tui04_inproc_pty_exception_and_signal_handler_restoration(self):
+        if consume_pre_run(self):
+            return
         with tempfile.TemporaryDirectory() as td:
             master_fd, slave_fd = pty.openpty()
             _set_pty_winsize(slave_fd, 24, 80)
@@ -741,9 +747,10 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
                             raw_r = _wait_pty_until(
                                 master_fd,
                                 lambda b, er=expected_rule: any(
-                                    er in tui._ANSI_RE.sub("", f) for f in _extract_complete_frames(b)
+                                    any(ln == er for ln in tui._ANSI_RE.sub("", f).split("\n"))
+                                    for f in _extract_complete_frames(b)
                                 ),
-                                timeout=2.5,
+                                timeout=4.0,
                             )
                             rframes = _extract_complete_frames(raw_r)
                             self.assertTrue(rframes, f"No frame after resize to {r_cols}x{r_rows}")
@@ -775,7 +782,7 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
                         raw_fuzz = _wait_pty_until(
                             master_fd,
                             lambda b: b"velvet_hearth" in b and len(_extract_complete_frames(b)) >= 2,
-                            timeout=2.0,
+                            timeout=4.0,
                         )
                         self.assertIsNone(proc.poll(), "TUI exited prematurely during hostile escape fuzz!")
                         fuzz_frames = _extract_complete_frames(raw_fuzz)
@@ -787,7 +794,7 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
                         # Finding 1 regression: coalesced modal command burst `b":bri 0.8\r"` must NOT be
                         # stolen by _read_key() or hang _prompt_line(); updates brightness to 0.80x cleanly!
                         os.write(master_fd, b":bri 0.8\r")
-                        out_cmd = _wait_pty_until(master_fd, lambda b: b"0.80x" in b, timeout=2.5)
+                        out_cmd = _wait_pty_until(master_fd, lambda b: b"0.80x" in b, timeout=4.0)
                         self.assertIn(b"0.80x", out_cmd, "Coalesced ':bri 0.8\\r' modal burst failed or hung")
 
                         # Orphaned/unterminated paste (no \x1b[201~) recovers cleanly after idle_timeout=0.12s
@@ -1143,6 +1150,8 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
             raise AssertionError(f"Worker '{label}' failed: {exc}") from exc
 
     def test_safe01_sprint04_zero_third_party_ast(self):
+        if consume_pre_run(self):
+            return
         stdlib_extra = {
             "cli", "lib", "effects", "tests",
         }

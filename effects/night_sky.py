@@ -66,7 +66,7 @@ class Twinkle:
         peak: Optional[float] = None,
         initial_elapsed: float = 0.0,
     ):
-        self.duration = float(duration) if duration is not None else rng.uniform(1.80, 2.60)
+        self.duration = max(0.05, float(duration)) if duration is not None else rng.uniform(1.80, 2.60)
         self.peak = clamp(float(peak) if peak is not None else rng.uniform(0.65, 1.0), 0.1, 1.0)
         self.elapsed = clamp(float(initial_elapsed), 0.0, self.duration)
 
@@ -132,6 +132,8 @@ class NightSkyRenderer:
 
     def render_hsbk(self, elapsed: float, dt: float = 0.05, sim_dt: Optional[float] = None) -> list:
         """Synthesize one zone frame as float (hue_deg, sat_0_1, bri_0_1, kelvin) tuples."""
+        if dt <= 0.0 and self.damper.prev_hsbk is not None:
+            return self.damper.smooth(self.damper.prev_hsbk, dt)
         t_sim = elapsed * self.speed
         dt_eff = (dt * self.speed) if sim_dt is None else sim_dt
 
@@ -153,21 +155,34 @@ class NightSkyRenderer:
         sky_breath = 0.5 + 0.5 * math.sin(two_pi * t_sim / 31.0 + self.sky_phase)
 
         raw = []
-        for i in range(self.zone_count):
-            u = float(i) / denom if self.zone_count > 1 else 0.0
-            # Subtle deep-twilight sky modulation so resting zones stay richly blue-violet and alive
-            wave = math.sin(two_pi * (u * 0.75 - t_sim / 47.0) + self.sky_phase)
+        sin = math.sin
+        zc = self.zone_count
+        inv_denom = (1.0 / float(zc - 1)) if zc > 1 else 0.0
+        sky_phase = self.sky_phase
+        twinkles = self.twinkles
+        bri_scale = self.brightness
+        base_s = bs0 - 0.015 * sky_breath
+        base_s = 0.78 if base_s < 0.78 else (0.94 if base_s > 0.94 else base_s)
+        base_k = bk0 + 40.0 * sky_breath
+        breath_factor = 0.0035 * (0.6 + 0.4 * sky_breath)
+        t_phase = t_sim / 47.0
+        for i in range(zc):
+            u = i * inv_denom
+            wave = sin(two_pi * (u * 0.75 - t_phase) + sky_phase)
             base_h = (bh0 + 1.8 * wave) % 360.0
-            base_s = clamp(bs0 - 0.015 * sky_breath, 0.78, 0.94)
-            base_b = clamp(bb0 + 0.0035 * (0.5 + 0.5 * wave) * (0.6 + 0.4 * sky_breath), 0.022, 0.050)
-            base_k = bk0 + 40.0 * sky_breath
-            base_col = (base_h, base_s, base_b, base_k)
+            base_b = bb0 + breath_factor * (0.5 + 0.5 * wave)
+            base_b = 0.022 if base_b < 0.022 else (0.050 if base_b > 0.050 else base_b)
 
-            tw = self.twinkles[i]
-            col = tw.blend_with_base(base_col) if tw is not None else base_col
-            h, s, b, k = col
-            b_scaled = clamp(b * self.brightness, 0.008, 0.92)
-            raw.append((h, clamp(s, 0.0, 1.0), b_scaled, clamp(k, 1500.0, 9000.0)))
+            tw = twinkles[i]
+            if tw is not None:
+                h, s, b, k = tw.blend_with_base((base_h, base_s, base_b, base_k))
+            else:
+                h, s, b, k = base_h, base_s, base_b, base_k
+            b_scaled = b * bri_scale
+            b_scaled = 0.008 if b_scaled < 0.008 else (0.92 if b_scaled > 0.92 else b_scaled)
+            sc = 0.0 if s < 0.0 else (1.0 if s > 1.0 else s)
+            kc = 1500.0 if k < 1500.0 else (9000.0 if k > 9000.0 else k)
+            raw.append((h, sc, b_scaled, kc))
 
         return self.damper.smooth(raw, dt)
 

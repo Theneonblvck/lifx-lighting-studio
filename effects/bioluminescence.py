@@ -99,6 +99,8 @@ class BioluminescenceRenderer:
         self.damper = ZoneDamper(self.zone_count, tau=0.16)
 
     def render_hsbk(self, elapsed: float, dt: float, sim_dt: Optional[float] = None) -> list:
+        if dt <= 0.0 and self.damper.prev is not None:
+            return self.damper.smooth(self.damper.prev, dt)
         t = elapsed * self.speed
         dt_eff = (dt * self.speed) if sim_dt is None else sim_dt
 
