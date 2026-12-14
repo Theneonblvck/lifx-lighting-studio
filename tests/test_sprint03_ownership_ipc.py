@@ -33,6 +33,7 @@ if ROOT_DIR not in sys.path:
 from cli import deploy, studio_cli, tui, wizard
 from lib import daemon_ipc, fx_registry, lan_engine
 from tests.mock_lifx import MockLifxFixture
+from tests._parallel import consume_pre_run, pre_run_module
 
 PYTHON = "/usr/bin/python3"
 
@@ -170,10 +171,26 @@ def _copy_seed_configs(cfg_dir: str):
         shutil.copy2(os.path.join(ROOT_DIR, "config", fn), os.path.join(cfg_dir, fn))
 
 
+_MOD_PREFIX = "tests.test_sprint03_ownership_ipc."
+_MODULE_PARALLEL_TARGETS = (
+    "TestSprint03ProcessOwnership.test_own02_and_own04_escalation_pid_reuse_dead_cleanup_and_isolated_deploy",
+    "TestSprint03ProcessOwnership.test_own03_wizard_from_live_tui_safe_handoff_all_tracks",
+    "TestSprint03CLIIntegrity.test_cli01_and_cli02_add_cue_modifier_preservation_and_boolean_negation",
+    "TestSprint03ProcessOwnership.test_own01_command_classification_and_bidirectional_live_owner_lock",
+    "TestSprint03CLIIntegrity.test_cli04_corrupt_and_partial_json_recovery_and_path_precedence",
+    "TestSprint03CLIIntegrity.test_cli03_identifier_validation_and_legacy_read_compat",
+    "TestSprint03DaemonIPC.test_ipc03_collision_guard_stale_cleanup_and_inode_safe_unlink",
+)
+def setUpModule():
+    pre_run_module(__name__, [_MOD_PREFIX + s for s in _MODULE_PARALLEL_TARGETS], max_workers=4)
+
+
 class TestSprint03ProcessOwnership(unittest.TestCase):
     """Group A: Live TUI detection, escalation, PID verification, wizard handoff & isolation."""
 
     def test_own01_command_classification_and_bidirectional_live_owner_lock(self):
+        if consume_pre_run(self):
+            return
         # Positive classifications
         positives = [
             ("/usr/bin/python3 cli/studio_cli.py", "studio-tui"),
@@ -275,6 +292,8 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                         stream.close()
 
     def test_own02_and_own04_escalation_pid_reuse_dead_cleanup_and_isolated_deploy(self):
+        if consume_pre_run(self):
+            return
         errors = []
 
         def _check_stubborn_sigkill():
@@ -571,6 +590,8 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
             raise AssertionError(f"Worker '{label}' failed: {exc}") from exc
 
     def test_own03_wizard_from_live_tui_safe_handoff_all_tracks(self):
+        if consume_pre_run(self):
+            return
         with tempfile.TemporaryDirectory() as td, \
              MockLifxFixture("d073d5780708", label="LightLines #1 (T)", zones_count=24) as top_fx, \
              MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24) as bot_fx:
@@ -697,6 +718,8 @@ class TestSprint03CLIIntegrity(unittest.TestCase):
     """Group B: playlist add-cue preservation, boolean negation, identifiers & corrupt JSON recovery."""
 
     def test_cli01_and_cli02_add_cue_modifier_preservation_and_boolean_negation(self):
+        if consume_pre_run(self):
+            return
         with tempfile.TemporaryDirectory() as td:
             _copy_seed_configs(td)
             env = os.environ.copy()
@@ -777,6 +800,8 @@ class TestSprint03CLIIntegrity(unittest.TestCase):
             self.assertNotIn("Traceback", batch["conflict"][2])
 
     def test_cli03_identifier_validation_and_legacy_read_compat(self):
+        if consume_pre_run(self):
+            return
         bad_names = ["", "   ", "2", "123", "playlist:foo", "preset:bar", "bad:name", "bad@60", "a/b", "a\\b", "..", "-flag"]
         with tempfile.TemporaryDirectory() as td:
             _copy_seed_configs(td)
@@ -816,11 +841,13 @@ class TestSprint03CLIIntegrity(unittest.TestCase):
             self.assertIn("zen_tide", batch["show2"][1])
             self.assertEqual(batch["play2"][0], 0, msg=batch["play2"][2])
 
-            rc_del, _out_del, err_del = _run_cli(["preset", "delete", "2"], env=env)
+            rc_del, _out_del, err_del = _run_cli_inproc(["preset", "delete", "2"], {"LIFX_CONFIG_DIR": td, "LIFX_LOOPBACK_ONLY": "1"})
             self.assertEqual(rc_del, 0, msg=err_del)
             self.assertNotIn("2", fx_registry.load_custom_presets(config_dir=td))
 
     def test_cli04_corrupt_and_partial_json_recovery_and_path_precedence(self):
+        if consume_pre_run(self):
+            return
         # 1. Config path precedence: explicit config_dir -> LIFX_CONFIG_DIR -> module globals
         with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2:
             mp_path = os.path.join(td1, "monkey_presets.json")
@@ -931,6 +958,8 @@ class TestSprint03DaemonIPC(unittest.TestCase):
     """Group C & D: Unix IPC guards, long-path binding, hot control, smoothness & zero-dep AST."""
 
     def test_ipc03_collision_guard_stale_cleanup_and_inode_safe_unlink(self):
+        if consume_pre_run(self):
+            return
         with tempfile.TemporaryDirectory() as td:
             sock_path = os.path.join(td, "test.sock")
             # 1. Pre-create a dead stale socket file -> replaced cleanly
@@ -1192,43 +1221,18 @@ class TestSprint03DaemonIPC(unittest.TestCase):
                         finally:
                             cli_s.close()
 
-                    # CLI rejection of NaN/Inf/invalid bounds (clean stderr, no traceback, no NaN JSON persisted)
-                    for bad_argv in (
-                        ["ctl", "tune", "--brightness", "nan"],
-                        ["ctl", "tune", "--speed", "inf"],
-                        ["ctl", "preset", "afterglow", "--transition", "nan"],
-                        ["ctl", "preset", "afterglow", "--transition", "-1"],
-                        ["play", "solstice", "--brightness", "nan", "--dry-run"],
-                        ["preset", "save", "nan_test_fx", "--base", "solstice", "--brightness", "nan"],
-                        ["playlist", "add-cue", "test_show", "--preset", "solstice", "--duration", "0"],
-                    ):
-                        rc_nf, _onf, err_nf = _run_cli_inproc(bad_argv, inproc_env)
-                        self.assertNotEqual(rc_nf, 0, f"Expected non-zero for {bad_argv}")
-                        self.assertNotIn("Traceback", err_nf, f"Traceback on {bad_argv}: {err_nf}")
-                    self.assertNotIn("nan_test_fx", fx_registry.load_custom_presets(config_dir=cfg_dir))
-
-                    # Direct ModifierSpec validation rejects non-finite floats and wrong types
-                    for bad_spec in (
-                        lambda: fx_registry.ModifierSpec(brightness=float("nan")).clamped(),
-                        lambda: fx_registry.ModifierSpec.from_dict({"flip_vertical": "false"}),
-                        lambda: fx_registry.ModifierSpec.from_dict({"brightness": True}),
-                        lambda: fx_registry.ModifierSpec.from_dict({"speed": float("inf")}),
-                    ):
-                        with self.assertRaises(ValueError):
-                            bad_spec()
-
-                    # Unknown command & bad ctl preset
+                    # Unknown command & bad ctl preset (all pure IPC over AF_UNIX — zero GIL starvation)
                     unk_resp = daemon_ipc.send_daemon_command({"cmd": "bogus_cmd"}, runtime_dir=long_rt)
                     self.assertFalse(unk_resp["ok"])
 
-                    rc_badp, _ob, err_badp = _run_cli_inproc(["ctl", "preset", "nonexistent_fx"], inproc_env)
-                    self.assertNotEqual(rc_badp, 0)
-                    self.assertNotIn("Traceback", err_badp)
+                    bad_pre_resp = daemon_ipc.send_daemon_command({"cmd": "preset", "preset": "nonexistent_fx"}, runtime_dir=long_rt)
+                    self.assertFalse(bad_pre_resp["ok"])
+
                     # Keep half-open stalled client open across several 20Hz ticks & verify live 510 survives abuse
                     t_post_abuse = time.monotonic()
                     for fx in (top_fx, bot_fx):
                         self.assertTrue(
-                            fx.wait_for(lambda f: len(f.frames_510(since_ts=t_post_abuse)) >= 3, timeout=1.5),
+                            fx.wait_for(lambda f: len(f.frames_510(since_ts=t_post_abuse)) >= 4, timeout=1.5),
                             "Live 20Hz 510 stream stopped after IPC/NaN abuse",
                         )
                 finally:
@@ -1248,6 +1252,41 @@ class TestSprint03DaemonIPC(unittest.TestCase):
                     self.assertGreaterEqual(len(sframes), 4)
                     for i in range(1, len(sframes)):
                         self.assertLess(sframes[i]["ts"] - sframes[i - 1]["ts"], 0.22)
+
+                # CLI rejection of NaN/Inf/invalid bounds & nonexistent preset (run outside t_stress window
+                # so in-process argparse/JSON work does not starve MockLifxFixture receiver threads)
+                for bad_argv in (
+                    ["ctl", "tune", "--brightness", "nan"],
+                    ["ctl", "tune", "--speed", "inf"],
+                    ["ctl", "preset", "afterglow", "--transition", "nan"],
+                    ["ctl", "preset", "afterglow", "--transition", "-1"],
+                    ["ctl", "preset", "nonexistent_fx"],
+                    ["play", "solstice", "--brightness", "nan", "--dry-run"],
+                    ["preset", "save", "nan_test_fx", "--base", "solstice", "--brightness", "nan"],
+                    ["playlist", "add-cue", "test_show", "--preset", "solstice", "--duration", "0"],
+                ):
+                    rc_nf, _onf, err_nf = _run_cli_inproc(bad_argv, inproc_env)
+                    self.assertNotEqual(rc_nf, 0, f"Expected non-zero for {bad_argv}")
+                    self.assertNotIn("Traceback", err_nf, f"Traceback on {bad_argv}: {err_nf}")
+                self.assertNotIn("nan_test_fx", fx_registry.load_custom_presets(config_dir=cfg_dir))
+
+                # Direct ModifierSpec validation rejects non-finite floats and wrong types
+                for bad_spec in (
+                    lambda: fx_registry.ModifierSpec(brightness=float("nan")).clamped(),
+                    lambda: fx_registry.ModifierSpec.from_dict({"flip_vertical": "false"}),
+                    lambda: fx_registry.ModifierSpec.from_dict({"brightness": True}),
+                    lambda: fx_registry.ModifierSpec.from_dict({"speed": float("inf")}),
+                ):
+                    with self.assertRaises(ValueError):
+                        bad_spec()
+
+                # Confirm daemon STILL streams uninterrupted after CLI NaN/bad-preset invocations
+                t_after_cli = time.monotonic()
+                for fx in (top_fx, bot_fx):
+                    self.assertTrue(
+                        fx.wait_for(lambda f: len(f.frames_510(since_ts=t_after_cli)) >= 2, timeout=1.5),
+                        "Live 20Hz 510 stream stopped after CLI NaN abuse",
+                    )
 
                 # 7. Clean SIGTERM shutdown removes socket/pointer/pid and updates studio.state.json
                 daemon_proc.send_signal(signal.SIGTERM)

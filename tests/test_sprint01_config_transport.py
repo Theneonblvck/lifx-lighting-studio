@@ -29,6 +29,7 @@ from lib import fx_registry, lan_engine
 from effects import solstice, studio as effects_studio
 from cli import studio_cli
 from tests.mock_lifx import MockLifxFixture, assert_valid_lifx_header
+from tests._parallel import consume_pre_run, pre_run_module
 
 
 PYTHON = "/usr/bin/python3"
@@ -44,6 +45,23 @@ def _loopback_transport(targets, **kwargs) -> lan_engine.TransportConfig:
         reconnect_error_threshold=kwargs.pop("reconnect_error_threshold", 5),
         **kwargs,
     )
+
+
+_MOD_PREFIX = "tests.test_sprint01_config_transport."
+_MODULE_PARALLEL_TARGETS = (
+    "TestSprint01ResilientLoopbackTransport.test_net09_immediate_oserror_and_os_eperm_reconnect_and_safe_teardown",
+    "TestSprint01ResilientLoopbackTransport.test_net05_truthful_wait_live_and_reconnect_logging",
+    "TestSprint01ResilientLoopbackTransport.test_net08_virtual_purge_auto_join_dhcp_move_and_empty_refresh",
+    "TestSprint01ResilientLoopbackTransport.test_net04_delayed_boot_auto_attach_wire_packets_and_settle",
+    "TestSprint01ResilientLoopbackTransport.test_net03_nonblocking_offline_start_and_set_live_mode_false",
+    "TestSprint01ResilientLoopbackTransport.test_net02_multi_fixture_discovery_port_tracking_and_cli_status",
+    "TestSprint01ConfigAndConsolidation.test_arch04_isolated_python39_imports_and_standalone_cli",
+    "TestSprint01ConfigAndConsolidation.test_arch02_solstice_backward_compat_and_arch03_studio_validation",
+    "TestSprint01ConfigAndConsolidation.test_cfg02_dynamic_config_propagation_and_label_precedence",
+    "TestSprint01ResilientLoopbackTransport.test_net10_fast_shutdown_under_long_timeouts_no_resource_warnings",
+)
+def setUpModule():
+    pre_run_module(__name__, [_MOD_PREFIX + s for s in _MODULE_PARALLEL_TARGETS], max_workers=4)
 
 
 class TestSprint01ConfigAndConsolidation(unittest.TestCase):
@@ -96,6 +114,8 @@ class TestSprint01ConfigAndConsolidation(unittest.TestCase):
         self.assertEqual(parsed[1]["role"], "bottom")
 
     def test_cfg02_dynamic_config_propagation_and_label_precedence(self):
+        if consume_pre_run(self):
+            return
         custom_yaml = (
             "lights:\n"
             "  - label: \"Custom Top #9\"\n"
@@ -261,6 +281,8 @@ class TestSprint01ConfigAndConsolidation(unittest.TestCase):
         self.assertNotIn("10.0.0.179", fx_src)
 
     def test_arch02_solstice_backward_compat_and_arch03_studio_validation(self):
+        if consume_pre_run(self):
+            return
         # Solstice backward compatibility
         comp = solstice.SolsticeCompositor(24, solstice.PALETTES["hearth"], role="bottom")
         f_float = comp.render_hsbk(1.0, dt=0.05)
@@ -313,6 +335,8 @@ class TestSprint01ConfigAndConsolidation(unittest.TestCase):
         self.assertAlmostEqual(rend.comp.speed_scale, solstice.PALETTES["hearth"]["tempo"], places=4)
 
     def test_arch04_isolated_python39_imports_and_standalone_cli(self):
+        if consume_pre_run(self):
+            return
         cmd_import = [
             PYTHON,
             "-I",
@@ -398,6 +422,8 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
                     os.environ[k] = v
 
     def test_net02_multi_fixture_discovery_port_tracking_and_cli_status(self):
+        if consume_pre_run(self):
+            return
         with MockLifxFixture("d073d5780708", label="LightLines #1 (T)", zones_count=24) as top_fx, \
              MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24) as bot_fx:
             # Launch read-only status subprocess concurrently with in-process discovery + zone probe
@@ -446,6 +472,8 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
             self.assertNotIn("(readback unavailable)", status_out)
 
     def test_net03_nonblocking_offline_start_and_set_live_mode_false(self):
+        if consume_pre_run(self):
+            return
         # Run basic offline start + in-flight discovery cancellation race concurrently on disjoint ports
         race_errors = []
 
@@ -524,6 +552,8 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
             raise race_errors[0]
 
     def test_net04_delayed_boot_auto_attach_wire_packets_and_settle(self):
+        if consume_pre_run(self):
+            return
         # Reserve 2 ephemeral ports, release them, start engine offline, then bind fixtures 0.4s later
         ports = []
         for _ in range(2):
@@ -604,6 +634,8 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
                 bot_fx.stop()
 
     def test_net05_truthful_wait_live_and_reconnect_logging(self):
+        if consume_pre_run(self):
+            return
         # Part A & Part B run concurrently on independent loopback ports
         errors = []
 
@@ -830,6 +862,8 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
             raise errors[0]
 
     def test_net08_virtual_purge_auto_join_dhcp_move_and_empty_refresh(self):
+        if consume_pre_run(self):
+            return
         errors = []
 
         def _check_run_live_dhcp():
@@ -943,6 +977,8 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
             raise errors[0]
 
     def test_net09_immediate_oserror_and_os_eperm_reconnect_and_safe_teardown(self):
+        if consume_pre_run(self):
+            return
         class _FailingEpermSock:
             def __init__(self):
                 self.closed = False
@@ -1036,6 +1072,8 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
                 fx_registry.safe_sendto = orig_safe_sendto
 
     def test_net10_fast_shutdown_under_long_timeouts_no_resource_warnings(self):
+        if consume_pre_run(self):
+            return
         s_tmp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s_tmp.bind(("127.0.0.1", 0))
         unused_port = s_tmp.getsockname()[1]

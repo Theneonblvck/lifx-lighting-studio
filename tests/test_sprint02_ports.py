@@ -29,6 +29,7 @@ from cli import deploy, tui, wizard
 from effects import afterglow, night_sky, studio as effects_studio
 from lib import fx_registry, lan_engine
 from tests.mock_lifx import MockLifxFixture, assert_valid_lifx_header
+from tests._parallel import consume_pre_run, pre_run_module
 
 PYTHON = "/usr/bin/python3"
 
@@ -148,6 +149,23 @@ def _run_concurrent_subprocesses(specs, timeout=20):
     return results
 
 
+_MOD_PREFIX = "tests.test_sprint02_ports."
+_MODULE_PARALLEL_TARGETS = (
+    "TestSprint02ZeroDepAndCLI.test_dep02_and_dep04_isolated_imports_cli_defaults_and_variant_validation",
+    "TestSprint02StudioIntegrationAndLoopbackWire.test_int01_int02_int03_int04_full_studio_integration",
+    "TestSprint02StudioIntegrationAndLoopbackWire.test_net01_loopback_udp_wire_standalone_subprocesses_and_lowtide_floor",
+    "TestSprint02AfterglowOptics.test_ag02_lowtide_5h_arc_dimming_slowdown_violet_and_c1_boundary",
+    "TestSprint02NightSkyOptics.test_ns02_zero_step_pops_and_zero_muddy_green_across_speeds",
+    "TestSprint02AfterglowOptics.test_ag03_per_variant_palettes_smoothness_and_swell_lifecycle",
+    "TestSprint02AfterglowOptics.test_ag04_pause_freeze_speed_decoupled_damping_and_crossfade",
+    "TestSprint02NightSkyOptics.test_ns03_pause_freeze_wall_dt_damping_and_crossfade",
+    "TestSprint02NightSkyOptics.test_ns01_twilight_base_star_contrast_startup_unsynced_and_zone_counts",
+    "TestSprint02AfterglowOptics.test_ag01_unsynced_top_bottom_t0_motion_and_zone_counts",
+)
+def setUpModule():
+    pre_run_module(__name__, [_MOD_PREFIX + s for s in _MODULE_PARALLEL_TARGETS], max_workers=4)
+
+
 class TestSprint02ZeroDepAndCLI(unittest.TestCase):
     """Group A: Zero-dep discipline, import safety & CLI compatibility."""
 
@@ -196,6 +214,8 @@ class TestSprint02ZeroDepAndCLI(unittest.TestCase):
         self.assertEqual(diff.stdout.strip(), "", "effects/morning.py must remain untouched")
 
     def test_dep02_and_dep04_isolated_imports_cli_defaults_and_variant_validation(self):
+        if consume_pre_run(self):
+            return
         base_env = os.environ.copy()
         specs = [
             (
@@ -334,6 +354,8 @@ class TestSprint02AfterglowOptics(unittest.TestCase):
     """Group B: afterglow optical & behavioral fidelity across all 5 variants."""
 
     def test_ag01_unsynced_top_bottom_t0_motion_and_zone_counts(self):
+        if consume_pre_run(self):
+            return
         for variant in afterglow.PALETTES:
             bot = afterglow.AfterglowRenderer(24, "bottom", 0, variant=variant)
             top = afterglow.AfterglowRenderer(24, "top", 1, variant=variant)
@@ -358,6 +380,8 @@ class TestSprint02AfterglowOptics(unittest.TestCase):
             self.assertEqual(len(f), zc)
 
     def test_ag02_lowtide_5h_arc_dimming_slowdown_violet_and_c1_boundary(self):
+        if consume_pre_run(self):
+            return
         self.assertEqual(afterglow.PALETTES["lowtide"]["arc_hours"], 5.0)
         lt = afterglow.AfterglowRenderer(24, "bottom", 0, variant="lowtide")
         self.assertAlmostEqual(lt.arc_progress(0.0), 0.0, places=6)
@@ -462,6 +486,8 @@ class TestSprint02AfterglowOptics(unittest.TestCase):
             prev = cur
 
     def test_ag03_per_variant_palettes_smoothness_and_swell_lifecycle(self):
+        if consume_pre_run(self):
+            return
         hsv_to_rgb = colorsys.hsv_to_rgb
         rep_frames = {v: [] for v in afterglow.PALETTES}
 
@@ -551,6 +577,8 @@ class TestSprint02AfterglowOptics(unittest.TestCase):
         self.assertGreater(max_boost, 0.005, "Swell did not boost brightness")
 
     def test_ag04_pause_freeze_speed_decoupled_damping_and_crossfade(self):
+        if consume_pre_run(self):
+            return
         eng = fx_registry.OrchestratorEngine(fps=20.0, live=False, transport=_loopback_cfg())
         for v in afterglow.PALETTES:
             if eng.paused:
@@ -645,6 +673,8 @@ class TestSprint02NightSkyOptics(unittest.TestCase):
     """Group C: night_sky twilight base, starlight contrast, smoothness & pause/xfade."""
 
     def test_ns01_twilight_base_star_contrast_startup_unsynced_and_zone_counts(self):
+        if consume_pre_run(self):
+            return
         # Resting non-twinkling zones stay in deep twilight blue-violet
         r_rest = night_sky.NightSkyRenderer(24, "bottom", 0)
         r_rest.twinkles = [None] * 24
@@ -698,6 +728,8 @@ class TestSprint02NightSkyOptics(unittest.TestCase):
             self.assertEqual(len(rz.render_hsbk(0.5, 0.05)), zc)
 
     def test_ns02_zero_step_pops_and_zero_muddy_green_across_speeds(self):
+        if consume_pre_run(self):
+            return
         hsv_to_rgb = colorsys.hsv_to_rgb
         for spd, bri_lim, rgb_lim in ((0.2, 0.05, 0.08), (1.0, 0.05, 0.08), (3.0, 0.10, 0.16)):
             bot = night_sky.NightSkyRenderer(24, "bottom", 0, speed=spd)
@@ -730,6 +762,8 @@ class TestSprint02NightSkyOptics(unittest.TestCase):
                 pb_b, pt_b, pb_rgb, pt_rgb = cb_b, ct_b, cb_rgb, ct_rgb
 
     def test_ns03_pause_freeze_wall_dt_damping_and_crossfade(self):
+        if consume_pre_run(self):
+            return
         eng = fx_registry.OrchestratorEngine(fps=20.0, live=False, transport=_loopback_cfg())
         eng.load_preset("night_sky", transition_sec=0.0)
         for _ in range(30):
@@ -813,6 +847,8 @@ class TestSprint02StudioIntegrationAndLoopbackWire(unittest.TestCase):
     """Group D: 9-preset registry, deploy, TUI hotkeys, wizard, and loopback UDP wire tests."""
 
     def test_int01_int02_int03_int04_full_studio_integration(self):
+        if consume_pre_run(self):
+            return
         # Launch concurrent studio_cli subprocesses first so they overlap with in-process checks
         env = os.environ.copy()
         env["LIFX_LOOPBACK_ONLY"] = "1"
@@ -941,6 +977,8 @@ class TestSprint02StudioIntegrationAndLoopbackWire(unittest.TestCase):
             self.assertIn(v, list_out)
 
     def test_net01_loopback_udp_wire_standalone_subprocesses_and_lowtide_floor(self):
+        if consume_pre_run(self):
+            return
         # LoopbackPolicyError guard rejects non-loopback target
         with self.assertRaises(lan_engine.LoopbackPolicyError):
             lan_engine.TransportConfig(unicast_targets=[("10.0.0.117", 56700)], loopback_only=True)

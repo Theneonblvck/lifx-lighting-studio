@@ -935,6 +935,7 @@ class InteractiveStudioTUI:
         runtime_dir: Optional[str] = None,
     ):
         self.engine = engine
+        self.engine.emit_config_stderr = False
         self.runtime_dir = runtime_dir
         self.ui = StudioUIState()
         self.ui.external_streamers = external_streamers or []
@@ -1094,7 +1095,9 @@ class InteractiveStudioTUI:
                 return None
 
             try:
-                chunk = os.read(fd, 256)
+                # Read 1 byte at a time so bytes following modal/wizard hotkeys (e.g. ':bri 0.8\r')
+                # remain untouched in the kernel PTY buffer for _prompt_line() / readline().
+                chunk = os.read(fd, 1)
             except InterruptedError:
                 if self._stop_requested:
                     return None
@@ -1109,7 +1112,7 @@ class InteractiveStudioTUI:
             if decoded:
                 self._pending_keys.extend(decoded)
                 return self._pending_keys.pop(0)
-            # Partial escape/UTF-8 sequence: extend deadline slightly so split bytes complete
+            # Partial escape/UTF-8/paste sequence: extend deadline so remaining bytes complete cleanly
             deadline = max(deadline, time.monotonic() + self._key_decoder.esc_timeout)
         return None
 
@@ -1527,7 +1530,7 @@ class InteractiveStudioTUI:
             elif key == "]":
                 self.ui.fade_sec = clamp(self.ui.fade_sec + 0.5, 0.5, 15.0)
             elif key == "v":
-                nv = self.engine.cycle_variant(transition_sec=min(self.ui.fade_sec, 3.0))
+                nv = self.engine.cycle_variant(transition_sec=min(self.ui.fade_sec, 3.0), emit_stderr=False)
                 self.ui.notice = f"Variant -> {nv}" if nv else "Active preset has no sub-variants."
             elif key == "f":
                 cur = snap["modifiers"]["flip_vertical"]
@@ -1543,9 +1546,9 @@ class InteractiveStudioTUI:
             elif key == " ":
                 self.engine.toggle_pause()
             elif key == "n":
-                self.engine.next_cue()
+                self.engine.next_cue(emit_stderr=False)
             elif key == "N":
-                self.engine.prev_cue()
+                self.engine.prev_cue(emit_stderr=False)
             elif key == "r":
                 found = self.engine.discover_fixtures()
                 self.ui.notice = f"Rediscovered {len(found)} live fixture(s)."

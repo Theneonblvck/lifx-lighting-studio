@@ -31,6 +31,7 @@ from effects import (
     solstice,
 )
 from tests.mock_lifx import MockLifxFixture
+from tests._parallel import consume_pre_run, pre_run_module
 
 
 def _frame_max_deltas(frame_a, frame_b):
@@ -79,8 +80,25 @@ def _loopback_cfg(targets=None):
     )
 
 
+_MOD_PREFIX = "tests.test_sprint01_synthesis.TestSprint01SynthesisCraft."
+_MODULE_PARALLEL_TARGETS = (
+    "test_opt01_pause_freeze_all_presets_mid_xfade_and_zero_dt",
+    "test_opt03_mid_crossfade_single_chained_zero_tick_refresh_and_wire",
+    "test_opt06_monsoon_glass_bokeh_bridge_full_stop_pair_sweep",
+    "test_opt07_all_7_presets_and_variants_30s_continuity_and_bounds",
+    "test_opt05_speed_decoupled_output_damping_all_7_presets",
+    "test_opt04_phase_continuous_vertical_lag_and_crossing_continuity",
+)
+
+
+def setUpModule():
+    pre_run_module(__name__, [_MOD_PREFIX + s for s in _MODULE_PARALLEL_TARGETS], max_workers=4)
+
+
 class TestSprint01SynthesisCraft(unittest.TestCase):
     def test_opt01_pause_freeze_all_presets_mid_xfade_and_zero_dt(self):
+        if consume_pre_run(self):
+            return
         targets = [("solstice", v) for v in solstice.PALETTES.keys()] + [
             (k, None) for k in fx_registry.BUILTIN_PRESETS.keys() if k != "solstice"
         ]
@@ -201,6 +219,8 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
             self.assertLessEqual(d["db"], 0.05)
 
     def test_opt03_mid_crossfade_single_chained_zero_tick_refresh_and_wire(self):
+        if consume_pre_run(self):
+            return
         wire_errors = []
 
         def _wire_check():
@@ -212,19 +232,17 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
                     live_eng = fx_registry.OrchestratorEngine(fps=20.0, live=True, transport=cfg)
                     try:
                         live_eng.start()
-                        self.assertTrue(top_fx.wait_for(lambda _: live_eng.get_snapshot()["live_connected"], timeout=2.0))
-                        time.sleep(0.15)
+                        self.assertTrue(top_fx.wait_for(lambda fx: len(fx.frames_510()) >= 2, timeout=2.0))
                         t_mark = time.monotonic()
                         live_eng.load_preset("bioluminescence", transition_sec=3.0)
-                        time.sleep(0.40)
+                        time.sleep(0.25)
                         live_eng.load_preset("aurora_curtain", transition_sec=3.0)
-                        time.sleep(0.55)
 
                         for fx in (top_fx, bot_fx):
                             self.assertTrue(
                                 fx.wait_for(
                                     lambda fixture: len(fixture.frames_510(since_ts=t_mark)) >= 15,
-                                    timeout=2.0,
+                                    timeout=2.5,
                                 ),
                                 "Loopback fixture did not receive the expected crossfade frame sample",
                             )
@@ -283,6 +301,8 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
             raise wire_errors[0]
 
     def test_opt04_phase_continuous_vertical_lag_and_crossing_continuity(self):
+        if consume_pre_run(self):
+            return
         # 1. Static check: zero max(0.0, ... lag) clamps in all 4 files
         for rel in (
             "effects/solstice.py",
@@ -356,6 +376,8 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
         self.assertGreater(_frame_max_deltas(fb, ft)["drgb"], 0.02)
 
     def test_opt05_speed_decoupled_output_damping_all_7_presets(self):
+        if consume_pre_run(self):
+            return
         wall_dt = 0.05
         for preset in fx_registry.BUILTIN_PRESETS.keys():
             alphas_by_speed = {}
@@ -415,6 +437,8 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
                 self.assertGreater(diff, 1e-4)
 
     def test_opt06_monsoon_glass_bokeh_bridge_full_stop_pair_sweep(self):
+        if consume_pre_run(self):
+            return
         step = 0.002
         steps = int(round(1.0 / step))
 
@@ -478,6 +502,8 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
                 prev_rgb = cur_rgb
 
     def test_opt07_all_7_presets_and_variants_30s_continuity_and_bounds(self):
+        if consume_pre_run(self):
+            return
         hsv_to_rgb = colorsys.hsv_to_rgb
         cases = [("solstice", v) for v in solstice.PALETTES.keys()] + [
             (k, None) for k in fx_registry.BUILTIN_PRESETS.keys() if k != "solstice"

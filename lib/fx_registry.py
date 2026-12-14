@@ -807,6 +807,7 @@ class OrchestratorEngine:
         self._connected_at = 0.0
 
         self.paused = False
+        self.emit_config_stderr = True
         self.packets_sent = 0
         self.last_status_msg = (
             "Waiting for LAN fixtures (auto-retrying)..." if self.live else "Preview mode (zero UDP egress)"
@@ -1064,13 +1065,14 @@ class OrchestratorEngine:
         modifiers: Optional[ModifierSpec] = None,
         transition_sec: float = 3.5,
         clear_playlist: bool = True,
-        emit_stderr: bool = True,
+        emit_stderr: Optional[bool] = None,
     ):
         transition_sec = _require_finite_float("transition_sec", transition_sec)
         if transition_sec < 0.0:
             raise ValueError("'transition_sec' must be >= 0")
+        eff_stderr = self.emit_config_stderr if emit_stderr is None else bool(emit_stderr)
         base_key, res_variant, res_mods, _meta = resolve_preset(
-            preset_name, variant_override=variant, mod_override=modifiers, emit_stderr=emit_stderr
+            preset_name, variant_override=variant, mod_override=modifiers, emit_stderr=eff_stderr
         )
         with self._lock:
             if clear_playlist:
@@ -1127,7 +1129,7 @@ class OrchestratorEngine:
             d[field_name] = float(d[field_name]) + delta
             self.active_slot.modifiers = ModifierSpec.from_dict(d)
 
-    def cycle_variant(self, transition_sec: float = 2.5):
+    def cycle_variant(self, transition_sec: float = 2.5, emit_stderr: Optional[bool] = None):
         with self._lock:
             if not self.active_slot:
                 return None
@@ -1139,7 +1141,14 @@ class OrchestratorEngine:
             nxt_v = variants[idx]
             mods = self.active_slot.modifiers
             pname = self.active_slot.base_key
-        self.load_preset(pname, variant=nxt_v, modifiers=mods, transition_sec=transition_sec, clear_playlist=False)
+        self.load_preset(
+            pname,
+            variant=nxt_v,
+            modifiers=mods,
+            transition_sec=transition_sec,
+            clear_playlist=False,
+            emit_stderr=emit_stderr,
+        )
         return nxt_v
 
     def reset_modifiers(self):
@@ -1154,9 +1163,10 @@ class OrchestratorEngine:
         self,
         playlist_name: str,
         loop_override: Optional[bool] = None,
-        emit_stderr: bool = True,
+        emit_stderr: Optional[bool] = None,
     ):
-        playlists = load_playlists(emit_stderr=emit_stderr)
+        eff_stderr = self.emit_config_stderr if emit_stderr is None else bool(emit_stderr)
+        playlists = load_playlists(emit_stderr=eff_stderr)
         if playlist_name not in playlists:
             raise ValueError(f"Unknown playlist '{playlist_name}'")
         pl = playlists[playlist_name]
@@ -1171,7 +1181,7 @@ class OrchestratorEngine:
                 cues_override=cues,
                 playlist_name_override=playlist_name,
                 loop_override=loop_val,
-                emit_stderr=emit_stderr,
+                emit_stderr=eff_stderr,
             )
 
     def _apply_cue(
@@ -1181,7 +1191,7 @@ class OrchestratorEngine:
         cues_override: Optional[List[dict]] = None,
         playlist_name_override: Optional[str] = None,
         loop_override: Optional[bool] = None,
-        emit_stderr: bool = True,
+        emit_stderr: Optional[bool] = None,
     ):
         cues = cues_override if cues_override is not None else self.playlist_cues
         pl_name = playlist_name_override if playlist_name_override is not None else self.playlist_name
@@ -1198,6 +1208,7 @@ class OrchestratorEngine:
         dur = _require_finite_float("duration_sec", cue.get("duration_sec", 60.0))
         if dur <= 0.0:
             raise ValueError(f"Playlist '{pl_name}' cue #{idx + 1} 'duration_sec' must be > 0")
+        eff_stderr = self.emit_config_stderr if emit_stderr is None else bool(emit_stderr)
         # Validate and load target preset BEFORE mutating playlist cursor/metadata
         self.load_preset(
             preset,
@@ -1205,7 +1216,7 @@ class OrchestratorEngine:
             modifiers=mods,
             transition_sec=trans,
             clear_playlist=False,
-            emit_stderr=emit_stderr,
+            emit_stderr=eff_stderr,
         )
         if cues_override is not None:
             self.playlist_cues = list(cues_override)
@@ -1218,7 +1229,7 @@ class OrchestratorEngine:
         self.cue_duration = max(3.0, dur)
         self.last_status_msg = f"Orchestrating [{self.playlist_name}] cue {idx + 1}/{len(self.playlist_cues)}: {preset}"
 
-    def next_cue(self):
+    def next_cue(self, emit_stderr: Optional[bool] = None):
         with self._lock:
             if not self.playlist_cues:
                 return
@@ -1231,14 +1242,14 @@ class OrchestratorEngine:
                     self.playlist_cues = []
                     self.last_status_msg = "Playlist completed"
                     return
-            self._apply_cue(nxt)
+            self._apply_cue(nxt, emit_stderr=emit_stderr)
 
-    def prev_cue(self):
+    def prev_cue(self, emit_stderr: Optional[bool] = None):
         with self._lock:
             if not self.playlist_cues:
                 return
             prv = (self.cue_index - 1) % len(self.playlist_cues)
-            self._apply_cue(prv)
+            self._apply_cue(prv, emit_stderr=emit_stderr)
 
     def set_paused(self, paused: bool) -> bool:
         with self._lock:

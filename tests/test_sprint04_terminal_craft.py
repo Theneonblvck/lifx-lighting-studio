@@ -36,6 +36,7 @@ if ROOT_DIR not in sys.path:
 from cli import deploy, tui, wizard
 from lib import daemon_ipc, fx_registry, lan_engine
 from tests.mock_lifx import MockLifxFixture
+from tests._parallel import consume_pre_run, pre_run_module
 
 PYTHON = sys.executable
 
@@ -538,6 +539,13 @@ class TestSprint04CrashProofOpsAndDaemonAwareness(unittest.TestCase):
                         frame_c = tui.render_dashboard_frame(eng.get_snapshot(), ctrl.ui, 80, 24)
                         ctrl.ui.tab = "playlists"
                         tui.render_dashboard_frame(eng.get_snapshot(), ctrl.ui, 80, 24)
+                        # Finding 2 regression: n/N cue stepping, v variant cycling & step_frame auto-advance
+                        # under corrupt custom_presets.json must emit ZERO stderr over alt-screen!
+                        ctrl.handle_key("n")
+                        ctrl.handle_key("N")
+                        ctrl.handle_key("v")
+                        eng.cue_elapsed = eng.cue_duration + 0.1
+                        eng.step_frame(0.05)
                     self.assertEqual(err_buf.getvalue(), "", "Corrupt JSON leaked stderr onto alt-screen!")
                     self.assertIn("solstice", tui._ANSI_RE.sub("", frame_c))
                     self.assertTrue(ctrl.ui.notice)
@@ -669,10 +677,16 @@ class TestSprint04CrashProofOpsAndDaemonAwareness(unittest.TestCase):
                 eng.stop()
 
 
+def setUpModule():
+    pre_run_module(__name__, (), max_workers=2)
+
+
 class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
     """Parallelized real-PTY TUI, hostile fuzz, restore, live daemon IPC & 4-track Wizard."""
 
     def test_pty_parallel_tui_resize_fuzz_restore_daemon_and_wizard_4_tracks(self):
+        if consume_pre_run(self):
+            return
         errors = []
 
         # Worker 1: Real 80x24 PTY + TIOCSWINSZ/SIGWINCH resize + hostile fuzz + normal quit
@@ -758,9 +772,11 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
                             + "é—🔥".encode("utf-8")
                         )
                         os.write(master_fd, fuzz)
-                        # Also test orphaned paste recovery (no \x1b[201~)
-                        os.write(master_fd, b"\x1b[200~q999")
-                        raw_fuzz = _drain_pty(master_fd, duration=0.22)
+                        raw_fuzz = _wait_pty_until(
+                            master_fd,
+                            lambda b: b"velvet_hearth" in b and len(_extract_complete_frames(b)) >= 2,
+                            timeout=2.0,
+                        )
                         self.assertIsNone(proc.poll(), "TUI exited prematurely during hostile escape fuzz!")
                         fuzz_frames = _extract_complete_frames(raw_fuzz)
                         if fuzz_frames:
@@ -768,7 +784,18 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
                             hdr_line = tui._ANSI_RE.sub("", fuzz_frames[-1].split("\n")[0])
                             self.assertIn("solstice", hdr_line)
 
-                        # Real 'q' now exits cleanly and restores terminal
+                        # Finding 1 regression: coalesced modal command burst `b":bri 0.8\r"` must NOT be
+                        # stolen by _read_key() or hang _prompt_line(); updates brightness to 0.80x cleanly!
+                        os.write(master_fd, b":bri 0.8\r")
+                        out_cmd = _wait_pty_until(master_fd, lambda b: b"0.80x" in b, timeout=2.5)
+                        self.assertIn(b"0.80x", out_cmd, "Coalesced ':bri 0.8\\r' modal burst failed or hung")
+
+                        # Orphaned/unterminated paste (no \x1b[201~) recovers cleanly after idle_timeout=0.12s
+                        os.write(master_fd, b"\x1b[200~q999")
+                        _drain_pty(master_fd, duration=0.30)
+                        self.assertIsNone(proc.poll(), "Orphaned paste caused premature TUI exit!")
+
+                        # Real 'q' now exits cleanly and restores terminal (proving orphaned paste didn't wedge!)
                         os.write(master_fd, b"q")
                         tail = _wait_pty_until(master_fd, lambda b: b"\x1b[?1049l" in b, timeout=3.0)
                         proc.wait(timeout=3.0)
@@ -1044,7 +1071,7 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
                             with open(pl_file, "wb") as fh:
                                 fh.write(corrupt)
 
-                            with redirect_stdout(io.StringIO()):
+                            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                                 m_in = iter(["1", "3", "2", "1", "1", "safe_m", "desc"])
                                 with mock.patch("builtins.input", side_effect=lambda _p="": next(m_in)):
                                     self.assertIsNone(wizard.wizard_mood(runtime_dir=rdir))
