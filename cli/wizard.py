@@ -11,7 +11,9 @@ dual-tube previews right in the terminal (zero external dependencies):
 
 import math
 import os
+import shutil
 import sys
+import textwrap
 from typing import Callable, Dict, List, Optional, Tuple
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,9 +32,14 @@ from cli.tui import (
     FG_WHITE,
     RESET,
     render_tube_bar,
+    sanitize_display_text,
+    visible_truncate,
+    visible_width,
 )
+from lib.daemon_ipc import query_daemon_telemetry
 from lib.fx_registry import (
     BUILTIN_PRESETS,
+    ConfigLoadError,
     ModifierSpec,
     OrchestratorEngine,
     load_custom_presets,
@@ -40,8 +47,31 @@ from lib.fx_registry import (
     resolve_preset,
     save_custom_preset,
     save_playlist,
+    validate_identifier,
 )
 from lib.lan_engine import clamp, discover_multizone_fixtures
+
+
+def _term_cols() -> int:
+    return max(40, shutil.get_terminal_size((80, 24)).columns)
+
+
+def _print_wrapped(text: str, cols: Optional[int] = None, indent: str = "  ", color: str = ""):
+    width = _term_cols() if cols is None else max(24, int(cols))
+    clean = sanitize_display_text(text)
+    if not clean:
+        return
+    wrapped = textwrap.wrap(
+        clean,
+        width=max(12, width - len(indent)),
+        break_long_words=True,
+        break_on_hyphens=False,
+    )
+    for line in wrapped:
+        if color:
+            print(f"{indent}{color}{line}{RESET}")
+        else:
+            print(f"{indent}{line}")
 
 
 class WizardCancelled(Exception):
@@ -69,7 +99,7 @@ def synthesize_preview_snapshots(
     top_serial = next((f["serial"] for f in engine.fixtures if f["role"] == "top"), engine.fixtures[0]["serial"])
     bot_serial = next((f["serial"] for f in engine.fixtures if f["role"] == "bottom"), engine.fixtures[-1]["serial"])
 
-    dt = 0.1
+    dt = 0.2
     max_t = max(sample_times) if sample_times else 2.0
     targets = sorted(set(sample_times))
     target_idx = 0
@@ -87,14 +117,32 @@ def synthesize_preview_snapshots(
     return snapshots
 
 
-def mini_swatch(preset_name: str, variant: Optional[str] = None, modifiers: Optional[ModifierSpec] = None) -> str:
-    """Compact 12-cell TrueColor swatch representing a preset's visual signature."""
-    snaps = synthesize_preview_snapshots(preset_name, variant=variant, modifiers=modifiers, sample_times=(8.0,))
+_SWATCH_CACHE: Dict[tuple, str] = {}
+
+
+def mini_swatch(
+    preset_name: str,
+    variant: Optional[str] = None,
+    modifiers: Optional[ModifierSpec] = None,
+    cells: int = 12,
+) -> str:
+    """Compact TrueColor swatch representing a preset's visual signature."""
+    n_cells = max(4, int(cells))
+    cache_key = None
+    if preset_name in BUILTIN_PRESETS:
+        mod_key = tuple(sorted(modifiers.to_dict().items())) if modifiers is not None else None
+        cache_key = (preset_name, variant, mod_key, n_cells)
+        cached = _SWATCH_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    snaps = synthesize_preview_snapshots(preset_name, variant=variant, modifiers=modifiers, sample_times=(2.0,))
     if not snaps:
         return ""
     _t, top_z, _bot_z = snaps[0]
-    sampled = top_z[::2] if len(top_z) >= 24 else top_z
-    return render_tube_bar(sampled, cells_per_zone=1)
+    bar = render_tube_bar(top_z, cells_per_zone=1, max_cells=n_cells)
+    if cache_key is not None:
+        _SWATCH_CACHE[cache_key] = bar
+    return bar
 
 
 def print_dual_tube_preview(
@@ -104,19 +152,25 @@ def print_dual_tube_preview(
     modifiers: Optional[ModifierSpec] = None,
     sample_times: Tuple[float, ...] = (3.0, 14.0),
 ):
+    cols = _term_cols()
     snaps = synthesize_preview_snapshots(preset_name, variant=variant, modifiers=modifiers, sample_times=sample_times)
-    v_str = f" [{variant}]" if variant else ""
-    print(f"\n  {BOLD}{FG_AMBER}Live Preview:{RESET} {BOLD}{FG_WHITE}{title}{RESET}{FG_CYAN}{v_str}{RESET}")
+    v_str = f" [{sanitize_display_text(variant)}]" if variant else ""
+    hdr = f"  {BOLD}{FG_AMBER}Live Preview:{RESET} {BOLD}{FG_WHITE}{sanitize_display_text(title)}{RESET}{FG_CYAN}{v_str}{RESET}"
+    print()
+    print(visible_truncate(hdr, cols))
     for ts, top_z, bot_z in snaps:
-        top_bar = render_tube_bar(top_z, cells_per_zone=2)
-        bot_bar = render_tube_bar(bot_z, cells_per_zone=2)
+        max_z = max(len(top_z), len(bot_z), 1)
+        max_bar_cells = max(8, cols - 23)
+        cells = 2 if (max_z * 2 <= max_bar_cells) else 1
+        top_bar = render_tube_bar(top_z, cells_per_zone=cells, max_cells=max_bar_cells)
+        bot_bar = render_tube_bar(bot_z, cells_per_zone=cells, max_cells=max_bar_cells)
         avg_tb = int(round(sum(z[2] for z in top_z) / max(1, len(top_z)) * 100))
         avg_tk = int(round(sum(z[3] for z in top_z) / max(1, len(top_z))))
         avg_bb = int(round(sum(z[2] for z in bot_z) / max(1, len(bot_z)) * 100))
         avg_bk = int(round(sum(z[3] for z in bot_z) / max(1, len(bot_z))))
         print(f"  {DIM}t={ts:4.1f}s{RESET}")
-        print(f"    {BOLD}TOP{RESET} {top_bar}  {FG_MUTED}{avg_tb:2d}% · {avg_tk:4d}K{RESET}")
-        print(f"    {BOLD}BOT{RESET} {bot_bar}  {FG_MUTED}{avg_bb:2d}% · {avg_bk:4d}K{RESET}")
+        print(visible_truncate(f"    {BOLD}TOP{RESET} {top_bar}  {FG_MUTED}{avg_tb:2d}% · {avg_tk:4d}K{RESET}", cols))
+        print(visible_truncate(f"    {BOLD}BOT{RESET} {bot_bar}  {FG_MUTED}{avg_bb:2d}% · {avg_bk:4d}K{RESET}", cols))
 
 
 # ---------------------------------------------------------------------------
@@ -125,17 +179,18 @@ def print_dual_tube_preview(
 
 
 def _banner(title: str, step: int = 0, total: int = 0, subtitle: str = ""):
+    cols = _term_cols()
     print()
-    rule = f"{DIM}{'─' * 68}{RESET}"
+    rule = f"{DIM}{'─' * min(68, cols)}{RESET}"
     print(rule)
     if step and total:
         dots = "".join(f"{FG_AMBER}●{RESET}" if i < step else f"{DIM}○{RESET}" for i in range(total))
         prog = f"  {FG_CYAN}Step {step}/{total}{RESET} {dots}"
     else:
         prog = ""
-    print(f"{BOLD}{FG_AMBER}✦ {title}{RESET}{prog}")
+    print(visible_truncate(f"{BOLD}{FG_AMBER}✦ {sanitize_display_text(title)}{RESET}{prog}", cols))
     if subtitle:
-        print(f"{FG_MUTED}  {subtitle}{RESET}")
+        _print_wrapped(subtitle, cols=cols, indent="  ", color=FG_MUTED)
     print(rule)
 
 
@@ -153,6 +208,25 @@ def _ask_text(prompt: str, default: str = "", allow_back: bool = False) -> str:
     return raw if raw else default
 
 
+def _ask_valid_identifier(
+    prompt: str,
+    default: str,
+    kind: str = "preset",
+    allow_back: bool = True,
+    forbid_builtins: bool = False,
+) -> str:
+    """Prompt for a preset or playlist identifier and validate upfront with retry."""
+    while True:
+        raw = _ask_text(prompt, default=default, allow_back=allow_back)
+        try:
+            clean = validate_identifier(raw, kind=kind)
+            if forbid_builtins and clean in BUILTIN_PRESETS:
+                raise ValueError(f"'{clean}' is a built-in preset name; choose a unique custom name")
+            return clean
+        except ValueError as exc:
+            _print_wrapped(str(exc), indent="  ", color=FG_ROSE)
+
+
 def _ask_float(prompt: str, default: float, lo: float, hi: float, allow_back: bool = False) -> float:
     while True:
         raw = _ask_text(f"{prompt} ({lo}..{hi})", default=f"{default:g}", allow_back=allow_back)
@@ -162,7 +236,7 @@ def _ask_float(prompt: str, default: float, lo: float, hi: float, allow_back: bo
                 raise ValueError("non-finite")
             return clamp(val, lo, hi)
         except ValueError:
-            print(f"  {FG_ROSE}Please enter a number between {lo} and {hi}.{RESET}")
+            print(f"  {FG_ROSE}Please enter a finite number between {lo} and {hi}.{RESET}")
 
 
 def _ask_bool(prompt: str, default: bool = False, allow_back: bool = False) -> bool:
@@ -182,13 +256,17 @@ def _ask_choice(
     default_idx: int = 1,
     allow_back: bool = False,
 ) -> str:
-    """Display numbered menu options `(key, label, detail)` and return selected `key`."""
+    """Display width-safe numbered menu options `(key, label, detail)` and return selected `key`."""
+    cols = _term_cols()
     print()
     for idx, (_key, label, detail) in enumerate(options, start=1):
+        prefix = f"  {FG_CYAN}[{idx}]{RESET} "
         rec = f" {FG_GREEN}(default){RESET}" if idx == default_idx else ""
-        print(f"  {FG_CYAN}[{idx}]{RESET} {BOLD}{FG_WHITE}{label}{RESET}{rec}")
+        avail = max(12, cols - visible_width(prefix) - visible_width(rec))
+        fitted_lbl = visible_truncate(f"{BOLD}{FG_WHITE}{label}{RESET}", avail)
+        print(f"{prefix}{fitted_lbl}{rec}")
         if detail:
-            print(f"      {FG_MUTED}{detail}{RESET}")
+            _print_wrapped(detail, cols=cols, indent="      ", color=FG_MUTED)
 
     while True:
         raw = _ask_text(prompt, default=str(default_idx), allow_back=allow_back)
@@ -240,6 +318,7 @@ MOOD_OPTIONS: List[Tuple[str, str, str]] = [
 def wizard_mood(
     on_apply: Optional[Callable] = None,
     before_deploy: Optional[Callable[[], None]] = None,
+    runtime_dir: Optional[str] = None,
 ) -> Optional[dict]:
     """4-step mood-driven FX recommender with live TrueColor preview, save, and deploy."""
     state = {
@@ -307,12 +386,14 @@ def wizard_mood(
 
                 _banner("Mood-to-FX Designer — Preview & Launch", 5, 5, mood_desc)
                 print_dual_tube_preview(BUILTIN_PRESETS[base_key]["title"], base_key, variant=variant, modifiers=mods)
-                print(
-                    f"\n  {FG_MUTED}Config: base={base_key}"
+                print()
+                cfg_line = (
+                    f"Config: base={base_key}"
                     f"{f' [{variant}]' if variant else ''} · bri={mods.brightness}x · spd={mods.speed}x · "
                     f"hue={mods.hue_shift:+.0f}° · sat={mods.sat_scale}x · K={mods.kelvin_offset:+.0f} · "
-                    f"flip={'on' if mods.flip_vertical else 'off'}{RESET}"
+                    f"flip={'on' if mods.flip_vertical else 'off'}"
                 )
+                _print_wrapped(cfg_line, indent="  ", color=FG_MUTED)
 
                 act_opts = [
                     ("save_only", "Save as Custom Preset", "Persist to config/custom_presets.json for anytime reuse"),
@@ -331,13 +412,28 @@ def wizard_mood(
                         initial_mods=mods,
                         on_apply=on_apply,
                         before_deploy=before_deploy,
+                        runtime_dir=runtime_dir,
                     )
 
                 if action in ("save_only", "deploy_daemon", "deploy_agent"):
                     default_name = f"{state['vibe']}_{state['twist']}" if state["twist"] != "pure" else f"my_{state['vibe']}"
-                    cname = _ask_text("Custom preset name", default=default_name, allow_back=True)
+                    cname = _ask_valid_identifier(
+                        "Custom preset name",
+                        default=default_name,
+                        kind="preset",
+                        allow_back=True,
+                        forbid_builtins=True,
+                    )
                     cdesc = _ask_text("Description", default=mood_desc, allow_back=True)
-                    save_custom_preset(cname, base_key, variant, mods, description=cdesc)
+                    try:
+                        save_custom_preset(cname, base_key, variant, mods, description=cdesc)
+                    except ConfigLoadError as exc:
+                        print()
+                        _print_wrapped(f"Cannot save custom preset: {exc}", indent="  ", color=FG_ROSE)
+                        return None
+                    except ValueError as exc:
+                        _print_wrapped(str(exc), indent="  ", color=FG_ROSE)
+                        continue
                     result["preset"] = cname
                     print(f"\n  {FG_GREEN}✓ Saved custom preset '{cname}' -> config/custom_presets.json{RESET}")
 
@@ -345,7 +441,12 @@ def wizard_mood(
                         if before_deploy:
                             before_deploy()
                         ok, msg, _pid = deploy.deploy_background_daemon(
-                            "preset", cname, variant=variant, modifiers=mods.to_dict(), exclude_pid=os.getpid()
+                            "preset",
+                            cname,
+                            variant=variant,
+                            modifiers=mods.to_dict(),
+                            exclude_pid=os.getpid(),
+                            runtime_dir=runtime_dir,
                         )
                         print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
                         if ok:
@@ -356,7 +457,13 @@ def wizard_mood(
                         if before_deploy:
                             before_deploy()
                         ok, msg = deploy.install_launchagent(
-                            "preset", cname, variant=variant, modifiers=mods.to_dict(), dry_run=False, exclude_pid=os.getpid()
+                            "preset",
+                            cname,
+                            variant=variant,
+                            modifiers=mods.to_dict(),
+                            dry_run=False,
+                            exclude_pid=os.getpid(),
+                            runtime_dir=runtime_dir,
                         )
                         print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
                         if ok:
@@ -382,6 +489,7 @@ def wizard_fx(
     initial_mods: Optional[ModifierSpec] = None,
     on_apply: Optional[Callable] = None,
     before_deploy: Optional[Callable[[], None]] = None,
+    runtime_dir: Optional[str] = None,
 ) -> Optional[dict]:
     """Guided step-by-step custom FX preset sculptor with TrueColor swatch catalog."""
     base_key = initial_base or "solstice"
@@ -445,13 +553,23 @@ def wizard_fx(
             elif step == 4:
                 _banner("Custom FX Preset Builder — Save & Deploy", 4, 4, "Give your custom preset a memorable name.")
                 while True:
-                    cname = _ask_text("Preset name (e.g. midnight_amber)", default=f"custom_{base_key}", allow_back=True)
+                    cname = _ask_valid_identifier(
+                        "Preset name (e.g. midnight_amber)",
+                        default=f"custom_{base_key}",
+                        kind="preset",
+                        allow_back=True,
+                        forbid_builtins=True,
+                    )
                     cdesc = _ask_text("Short description", default=f"Custom tuned {BUILTIN_PRESETS[base_key]['title']}", allow_back=True)
                     try:
                         save_custom_preset(cname, base_key, variant, mods, description=cdesc)
                         break
+                    except ConfigLoadError as exc:
+                        print()
+                        _print_wrapped(f"Cannot save custom preset: {exc}", indent="  ", color=FG_ROSE)
+                        return None
                     except ValueError as exc:
-                        print(f"  {FG_ROSE}{exc}{RESET}")
+                        _print_wrapped(str(exc), indent="  ", color=FG_ROSE)
 
                 print(f"\n  {FG_GREEN}✓ Saved '{cname}' to config/custom_presets.json{RESET}")
                 next_act = _ask_choice(
@@ -469,7 +587,12 @@ def wizard_fx(
                     if before_deploy:
                         before_deploy()
                     ok, msg, _pid = deploy.deploy_background_daemon(
-                        "preset", cname, variant=variant, modifiers=mods.to_dict(), exclude_pid=os.getpid()
+                        "preset",
+                        cname,
+                        variant=variant,
+                        modifiers=mods.to_dict(),
+                        exclude_pid=os.getpid(),
+                        runtime_dir=runtime_dir,
                     )
                     print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
                     if ok:
@@ -480,7 +603,13 @@ def wizard_fx(
                     if before_deploy:
                         before_deploy()
                     ok, msg = deploy.install_launchagent(
-                        "preset", cname, variant=variant, modifiers=mods.to_dict(), dry_run=False, exclude_pid=os.getpid()
+                        "preset",
+                        cname,
+                        variant=variant,
+                        modifiers=mods.to_dict(),
+                        dry_run=False,
+                        exclude_pid=os.getpid(),
+                        runtime_dir=runtime_dir,
                     )
                     print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
                     if ok:
@@ -539,23 +668,37 @@ STARTER_ARCS = {
 
 
 def _print_cue_timeline(cues: List[dict]):
+    cols = _term_cols()
     if not cues:
         print(f"  {DIM}(no cues yet){RESET}")
         return
     total_s = sum(float(c.get("duration_sec", 60)) for c in cues)
-    print(f"\n  {BOLD}{FG_CYAN}Cue Timeline{RESET} ({len(cues)} cues · ~{int(total_s // 60)}m {int(total_s % 60)}s cycle):")
+    hdr = f"  {BOLD}{FG_CYAN}Cue Timeline{RESET} ({len(cues)} cues · ~{int(total_s // 60)}m {int(total_s % 60)}s cycle):"
+    print()
+    print(visible_truncate(hdr, cols))
+    sw_cells = 8 if cols <= 84 else 12
     for idx, c in enumerate(cues, start=1):
-        sw = mini_swatch(c["preset"], variant=c.get("variant"), modifiers=ModifierSpec.from_dict(c.get("modifiers")))
-        v_s = f"[{c['variant']}]" if c.get("variant") else ""
-        print(
-            f"    {FG_AMBER}{idx}.{RESET} {sw}  {BOLD}{c['preset']}{RESET}{FG_CYAN}{v_s}{RESET}  "
-            f"{FG_MUTED}hold {c.get('duration_sec', 60):g}s  ↝  xfade {c.get('transition_sec', 6):g}s{RESET}"
+        try:
+            sw = mini_swatch(
+                c["preset"],
+                variant=c.get("variant"),
+                modifiers=ModifierSpec.from_dict(c.get("modifiers")),
+                cells=sw_cells,
+            )
+        except Exception:
+            sw = f"{FG_ROSE}(missing){RESET}"
+        v_s = f"[{sanitize_display_text(c['variant'])}]" if c.get("variant") else ""
+        line = (
+            f"    {FG_AMBER}{idx}.{RESET} {sw}  {BOLD}{sanitize_display_text(c['preset'])}{RESET}{FG_CYAN}{v_s}{RESET}  "
+            f"{FG_MUTED}hold {c.get('duration_sec', 60):g}s ↝ xfade {c.get('transition_sec', 6):g}s{RESET}"
         )
+        print(visible_truncate(line, cols))
 
 
 def wizard_show(
     on_apply: Optional[Callable] = None,
     before_deploy: Optional[Callable[[], None]] = None,
+    runtime_dir: Optional[str] = None,
 ) -> Optional[dict]:
     """Guided multi-cue playlist orchestration builder with visual timeline."""
     pl_name = "my_show"
@@ -568,7 +711,12 @@ def wizard_show(
         try:
             if step == 1:
                 _banner("Show / Playlist Orchestrator Wizard", 1, 3, "Name your show and optionally start from a curated arc.")
-                pl_name = _ask_text("Playlist name (e.g. friday_lounge)", default=pl_name, allow_back=False)
+                pl_name = _ask_valid_identifier(
+                    "Playlist name (e.g. friday_lounge)",
+                    default=pl_name,
+                    kind="playlist",
+                    allow_back=False,
+                )
                 pl_desc = _ask_text("Short description", default=pl_desc, allow_back=True)
                 loop = _ask_bool("Loop playlist continuously?", default=True, allow_back=True)
                 arc_opts = [(k, lbl, f"{len(arc)} starter cues" if arc else "Build every cue yourself") for k, (lbl, arc) in STARTER_ARCS.items()]
@@ -637,7 +785,16 @@ def wizard_show(
             elif step == 3:
                 _banner("Show / Playlist Orchestrator — Save & Deploy", 3, 3, f"Final review for '{pl_name}'.")
                 _print_cue_timeline(cues)
-                save_playlist(pl_name, pl_desc, cues, loop=loop)
+                try:
+                    save_playlist(pl_name, pl_desc, cues, loop=loop)
+                except ConfigLoadError as exc:
+                    print()
+                    _print_wrapped(f"Cannot save playlist: {exc}", indent="  ", color=FG_ROSE)
+                    return None
+                except ValueError as exc:
+                    _print_wrapped(str(exc), indent="  ", color=FG_ROSE)
+                    step = 1
+                    continue
                 print(f"\n  {FG_GREEN}✓ Saved playlist '{pl_name}' ({len(cues)} cues) -> config/playlists.json{RESET}")
 
                 next_act = _ask_choice(
@@ -655,7 +812,7 @@ def wizard_show(
                     if before_deploy:
                         before_deploy()
                     ok, msg, _pid = deploy.deploy_background_daemon(
-                        "playlist", pl_name, loop=loop, exclude_pid=os.getpid()
+                        "playlist", pl_name, loop=loop, exclude_pid=os.getpid(), runtime_dir=runtime_dir
                     )
                     print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
                     if ok:
@@ -666,7 +823,7 @@ def wizard_show(
                     if before_deploy:
                         before_deploy()
                     ok, msg = deploy.install_launchagent(
-                        "playlist", pl_name, loop=loop, dry_run=False, exclude_pid=os.getpid()
+                        "playlist", pl_name, loop=loop, dry_run=False, exclude_pid=os.getpid(), runtime_dir=runtime_dir
                     )
                     print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
                     if ok:
@@ -690,8 +847,9 @@ def wizard_deploy(
     on_apply: Optional[Callable] = None,
     skip_lan_probe: bool = False,
     before_deploy: Optional[Callable[[], None]] = None,
+    runtime_dir: Optional[str] = None,
 ) -> Optional[dict]:
-    """Guided deployment wizard: inspects fixtures/conflicts, picks target & runtime mode."""
+    """Guided deployment wizard: inspects fixtures/conflicts/daemon IPC, picks target & runtime mode."""
     target_mode = "preset"
     target_name = "solstice"
     variant = "hearth"
@@ -701,22 +859,58 @@ def wizard_deploy(
     while True:
         try:
             if step == 1:
-                _banner("Live Deployment Wizard", 1, 4, "Scanning environment, active streamers & LAN fixtures.")
-                streamers = deploy.scan_running_streamers()
+                cols = _term_cols()
+                _banner("Live Deployment Wizard", 1, 4, "Scanning environment, active streamers, daemon IPC & LAN fixtures.")
+                streamers = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=runtime_dir)
                 agents = deploy.launchagent_status()
+                telem = query_daemon_telemetry(runtime_dir=runtime_dir, timeout=0.25)
                 if not skip_lan_probe:
                     fixtures = discover_multizone_fixtures(timeout=1.6)
                     print(f"  {BOLD}LAN Fixtures Found:{RESET} {len(fixtures)}")
                     for f in fixtures:
-                        print(f"    • {f['label']} ({f['role']}) id:{f['serial']} @ {f['ip']} [{f['zones_count']}z]")
+                        fx_line = f"    • {sanitize_display_text(f['label'])} ({f['role']}) id:{f['serial']} @ {f['ip']} [{f['zones_count']}z]"
+                        print(visible_truncate(fx_line, cols))
                 else:
                     print(f"  {DIM}LAN probe skipped (--preview mode).{RESET}")
 
                 print(f"  {BOLD}Active Local Streamers:{RESET} {len(streamers)}")
                 for s in streamers:
-                    print(f"    • PID {s['pid']} [{s['kind']}] {DIM}{s['command'][:70]}{RESET}")
+                    prefix_s = f"    • PID {s['pid']} [{s['kind']}] "
+                    cmd_budget = max(12, cols - visible_width(prefix_s))
+                    cmd_clean = visible_truncate(sanitize_display_text(s["command"]), cmd_budget)
+                    print(f"{prefix_s}{DIM}{cmd_clean}{RESET}")
+
+                if telem:
+                    cstate = str(telem.get("connection_state") or "waiting").upper()
+                    paused_s = f" {FG_AMBER}[PAUSED]{RESET}" if telem.get("paused") else ""
+                    var_s = f" [{sanitize_display_text(telem['variant'])}]" if telem.get("variant") else ""
+                    d_hdr = (
+                        f"  {BOLD}Detached Daemon (Live IPC):{RESET} {FG_GREEN}{cstate}{RESET}{paused_s} "
+                        f"(PID {telem.get('pid')}, {telem.get('fixtures_count', 0)} fx, {telem.get('packets_sent', 0)} pkts)"
+                    )
+                    print(visible_truncate(d_hdr, cols))
+                    if telem.get("playlist"):
+                        d_act = (
+                            f"    Active: {FG_CYAN}{sanitize_display_text(telem['playlist'])}{RESET} "
+                            f"cue {telem.get('cue_index', 0) + 1}/{telem.get('cue_total', 0)} "
+                            f"({telem.get('cue_remaining_sec', 0.0):.1f}s left)"
+                        )
+                    else:
+                        d_act = f"    Active: {BOLD}{sanitize_display_text(telem.get('preset'))}{RESET}{FG_CYAN}{var_s}{RESET}"
+                    print(visible_truncate(d_act, cols))
+                else:
+                    dstate = deploy.read_daemon_state(runtime_dir=runtime_dir)
+                    if dstate:
+                        alive_s = f"{FG_GREEN}RUNNING{RESET}" if dstate.get("alive") else f"{FG_MUTED}stopped{RESET}"
+                        print(
+                            visible_truncate(
+                                f"  {BOLD}Detached Daemon:{RESET} {alive_s} ({dstate.get('mode')}:{dstate.get('target')})",
+                                cols,
+                            )
+                        )
+
                 loaded_agents = [lbl for lbl, info in agents.items() if info["loaded"]]
-                print(f"  {BOLD}Loaded LaunchAgents:{RESET} {', '.join(loaded_agents) if loaded_agents else 'none'}")
+                print(visible_truncate(f"  {BOLD}Loaded LaunchAgents:{RESET} {', '.join(loaded_agents) if loaded_agents else 'none'}", cols))
 
                 cont = _ask_choice(
                     "Proceed to select deployment target?",
@@ -730,7 +924,9 @@ def wizard_deploy(
                 if cont == "stop_all":
                     if before_deploy:
                         before_deploy()
-                    actions = deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True)
+                    actions = deploy.stop_conflicting_streamers(
+                        exclude_pid=os.getpid(), unload_agents=True, runtime_dir=runtime_dir
+                    )
                     print(f"  {FG_GREEN}{'; '.join(actions) if actions else 'Nothing active to stop.'}{RESET}")
                     return {"kind": "stopped_all", "stopped_all": True, "actions": actions}
                 step = 2
@@ -805,11 +1001,22 @@ def wizard_deploy(
                     before_deploy()
                 if deploy_mode == "daemon":
                     ok, msg, _pid = deploy.deploy_background_daemon(
-                        target_mode, target_name, variant=variant, modifiers=mods, exclude_pid=os.getpid()
+                        target_mode,
+                        target_name,
+                        variant=variant,
+                        modifiers=mods,
+                        exclude_pid=os.getpid(),
+                        runtime_dir=runtime_dir,
                     )
                 else:
                     ok, msg = deploy.install_launchagent(
-                        target_mode, target_name, variant=variant, modifiers=mods, dry_run=False, exclude_pid=os.getpid()
+                        target_mode,
+                        target_name,
+                        variant=variant,
+                        modifiers=mods,
+                        dry_run=False,
+                        exclude_pid=os.getpid(),
+                        runtime_dir=runtime_dir,
                     )
                 print(f"\n  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
                 res = {"kind": target_mode, target_mode: target_name, "variant": variant, "deploy_ok": ok, "deploy_msg": msg}
@@ -832,6 +1039,7 @@ def run_wizard(
     on_apply: Optional[Callable] = None,
     skip_lan_probe: bool = False,
     before_deploy: Optional[Callable[[], None]] = None,
+    runtime_dir: Optional[str] = None,
 ) -> Optional[dict]:
     """Run either a specific wizard track (`mood|fx|show|deploy`) or the top-level Wizard Hub."""
     try:
@@ -851,13 +1059,18 @@ def run_wizard(
             )
 
         if chosen == "mood":
-            return wizard_mood(on_apply=on_apply, before_deploy=before_deploy)
+            return wizard_mood(on_apply=on_apply, before_deploy=before_deploy, runtime_dir=runtime_dir)
         if chosen == "fx":
-            return wizard_fx(on_apply=on_apply, before_deploy=before_deploy)
+            return wizard_fx(on_apply=on_apply, before_deploy=before_deploy, runtime_dir=runtime_dir)
         if chosen == "show":
-            return wizard_show(on_apply=on_apply, before_deploy=before_deploy)
+            return wizard_show(on_apply=on_apply, before_deploy=before_deploy, runtime_dir=runtime_dir)
         if chosen == "deploy":
-            return wizard_deploy(on_apply=on_apply, skip_lan_probe=skip_lan_probe, before_deploy=before_deploy)
+            return wizard_deploy(
+                on_apply=on_apply,
+                skip_lan_probe=skip_lan_probe,
+                before_deploy=before_deploy,
+                runtime_dir=runtime_dir,
+            )
         raise ValueError(f"Unknown wizard track '{chosen}'")
     except WizardCancelled:
         print(f"\n{DIM}Wizard exited cleanly.{RESET}")

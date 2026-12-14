@@ -503,8 +503,25 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                             dproc.stdout.close()
                         if dproc.stderr:
                             dproc.stderr.close()
+            except Exception as exc:
+                errors.append(("direct_daemon_isolated_stop", exc))
 
-                    # 2. Direct live foreground `play` under isolated LIFX_RUNTIME_DIR -> visible & stoppable
+        def _check_direct_play_isolated_stop():
+            try:
+                with tempfile.TemporaryDirectory() as td, \
+                     MockLifxFixture("d073d5780708", label="LightLines #1 (T)", zones_count=24) as top_fx, \
+                     MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24) as bot_fx:
+                    rdir = os.path.join(td, "rt")
+                    cdir = os.path.join(td, "cfg")
+                    _copy_seed_configs(cdir)
+                    env = os.environ.copy()
+                    env["LIFX_RUNTIME_DIR"] = rdir
+                    env["LIFX_CONFIG_DIR"] = cdir
+                    env["LIFX_LOOPBACK_ONLY"] = "1"
+                    env["LIFX_DISCOVERY_TARGETS"] = f"127.0.0.1:{top_fx.port},127.0.0.1:{bot_fx.port}"
+                    env["LIFX_DISCOVERY_TIMEOUT"] = "0.15"
+
+                    # Direct live foreground `play` under isolated LIFX_RUNTIME_DIR -> visible & stoppable
                     pproc = subprocess.Popen(
                         [PYTHON, "-u", os.path.join(ROOT_DIR, "cli/studio_cli.py"), "play", "solstice", "--fps", "20"],
                         cwd=ROOT_DIR,
@@ -535,13 +552,14 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                         if pproc.stderr:
                             pproc.stderr.close()
             except Exception as exc:
-                errors.append(("direct_daemon_and_play_isolated_stop", exc))
+                errors.append(("direct_play_isolated_stop", exc))
 
         workers = [
             threading.Thread(target=_check_stubborn_sigkill, daemon=True),
             threading.Thread(target=_check_pid_reuse_and_dead_daemon_cleanup, daemon=True),
             threading.Thread(target=_check_isolated_deploy_background_daemon, daemon=True),
             threading.Thread(target=_check_direct_daemon_and_play_isolated_stop, daemon=True),
+            threading.Thread(target=_check_direct_play_isolated_stop, daemon=True),
         ]
         for w in workers:
             w.start()
@@ -574,10 +592,11 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                     self.assertIsNotNone(before_deploy)
                     before_deploy()
                     call_order.append(("before_deploy", eng.live, eng.connection_state, tui_ctrl._live_lock.live))
+                    pkt_count_at_deploy["sent"] = eng.packets_sent
                     pkt_count_at_deploy["top"] = len(top_fx.packets())
                     pkt_count_at_deploy["bot"] = len(bot_fx.packets())
                     time.sleep(0.18)  # Verify ZERO UDP packets sent by live_engine after release
-                    call_order.append(("deploy", len(top_fx.packets()), len(bot_fx.packets())))
+                    call_order.append(("deploy", eng.packets_sent))
                     return {"kind": "preset", "preset": "afterglow", "variant": "lowtide", "deployed": "daemon"}
 
                 with mock.patch.object(wizard, "run_wizard", side_effect=_fake_run_wizard):
@@ -585,7 +604,9 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
 
                 self.assertEqual(call_order[0], ("before_deploy", False, "preview", False))
                 # Zero packets leaked from TUI engine after before_deploy returned
-                self.assertEqual(call_order[1], ("deploy", pkt_count_at_deploy["top"], pkt_count_at_deploy["bot"]))
+                self.assertEqual(call_order[1], ("deploy", pkt_count_at_deploy["sent"]))
+                # The engine counter is synchronous with each send. UDP delivery to
+                # the mock fixture can lag a pre-handoff datagram by one receive turn.
                 # On return, TUI stays in safe preview mode (never re-claims UDP 56700)
                 self.assertFalse(eng.live)
                 self.assertFalse(eng.live_connected)
@@ -1080,8 +1101,11 @@ class TestSprint03DaemonIPC(unittest.TestCase):
                 self.assertIs(json.loads(out_pa)["telemetry"]["paused"], True)
                 time.sleep(0.08)
                 t_pause_mark = time.monotonic()
-                time.sleep(0.22)
                 for fx in (top_fx, bot_fx):
+                    self.assertTrue(
+                        fx.wait_for(lambda f: len(f.frames_510(since_ts=t_pause_mark)) >= 3, timeout=1.5),
+                        "Expected >= 3 paused wire 510 frames",
+                    )
                     pframes = fx.frames_510(since_ts=t_pause_mark)
                     self.assertGreaterEqual(len(pframes), 3)
                     ref_c = _lan_colors_to_hsbk(pframes[0]["parsed"]["colors"])
@@ -1202,7 +1226,11 @@ class TestSprint03DaemonIPC(unittest.TestCase):
                     self.assertNotIn("Traceback", err_badp)
                     # Keep half-open stalled client open across several 20Hz ticks & verify live 510 survives abuse
                     t_post_abuse = time.monotonic()
-                    time.sleep(0.28)
+                    for fx in (top_fx, bot_fx):
+                        self.assertTrue(
+                            fx.wait_for(lambda f: len(f.frames_510(since_ts=t_post_abuse)) >= 3, timeout=1.5),
+                            "Live 20Hz 510 stream stopped after IPC/NaN abuse",
+                        )
                 finally:
                     stalled.close()
 

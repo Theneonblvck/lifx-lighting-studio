@@ -49,6 +49,7 @@ ALLOWED_TOP_LEVEL_IMPORTS = {
     "json",
     "math",
     "os",
+    "pty",
     "plistlib",
     "random",
     "re",
@@ -68,6 +69,8 @@ ALLOWED_TOP_LEVEL_IMPORTS = {
     "time",
     "tty",
     "typing",
+    "textwrap",
+    "unicodedata",
     "unittest",
     "warnings",
     # Local repo packages & modules

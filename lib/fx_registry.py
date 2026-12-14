@@ -346,11 +346,12 @@ def validate_identifier(name: str, kind: str = "preset") -> str:
     return clean
 
 
-def _emit_config_warning(msg: str, warnings_out: Optional[List[str]] = None):
+def _emit_config_warning(msg: str, warnings_out: Optional[List[str]] = None, emit_stderr: bool = True):
     if warnings_out is not None:
         warnings_out.append(msg)
-    sys.stderr.write(f"[WARN] {msg}\n")
-    sys.stderr.flush()
+    if emit_stderr:
+        sys.stderr.write(f"[WARN] {msg}\n")
+        sys.stderr.flush()
 
 
 def _validate_preset_entry(entry) -> Optional[str]:
@@ -422,6 +423,7 @@ def load_custom_presets(
     strict: bool = False,
     config_dir: Optional[str] = None,
     warnings_out: Optional[List[str]] = None,
+    emit_stderr: bool = True,
 ) -> Dict[str, dict]:
     path = get_custom_presets_path(config_dir)
     if not os.path.exists(path):
@@ -432,14 +434,14 @@ def load_custom_presets(
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         if strict:
             raise ConfigLoadError(path, f"malformed JSON: {exc}") from exc
-        _emit_config_warning(f"Ignoring malformed custom presets file '{path}': {exc}", warnings_out)
+        _emit_config_warning(f"Ignoring malformed custom presets file '{path}': {exc}", warnings_out, emit_stderr=emit_stderr)
         return {}
 
     if not isinstance(data, dict) or not isinstance(data.get("presets"), dict):
         reason = "expected top-level JSON object with a 'presets' object"
         if strict:
             raise ConfigLoadError(path, reason)
-        _emit_config_warning(f"Ignoring schema-broken custom presets file '{path}': {reason}", warnings_out)
+        _emit_config_warning(f"Ignoring schema-broken custom presets file '{path}': {reason}", warnings_out, emit_stderr=emit_stderr)
         return {}
 
     out: Dict[str, dict] = {}
@@ -448,7 +450,7 @@ def load_custom_presets(
         if err:
             if strict:
                 raise ConfigLoadError(path, f"malformed preset entry '{key}': {err}")
-            _emit_config_warning(f"Skipping malformed custom preset '{key}' in '{path}': {err}", warnings_out)
+            _emit_config_warning(f"Skipping malformed custom preset '{key}' in '{path}': {err}", warnings_out, emit_stderr=emit_stderr)
             continue
         out[key] = entry
     return out
@@ -504,6 +506,7 @@ def resolve_preset(
     variant_override: Optional[str] = None,
     mod_override: Optional[ModifierSpec] = None,
     config_dir: Optional[str] = None,
+    emit_stderr: bool = True,
 ):
     """Resolve either a built-in or custom preset into (base_key, variant, modifiers, meta)."""
     if name in BUILTIN_PRESETS:
@@ -520,7 +523,7 @@ def resolve_preset(
             "fade_factor": meta["fade_factor"],
         }
 
-    customs = load_custom_presets(strict=False, config_dir=config_dir)
+    customs = load_custom_presets(strict=False, config_dir=config_dir, emit_stderr=emit_stderr)
     if name in customs:
         c = customs[name]
         base = c["base"]
@@ -540,17 +543,20 @@ def resolve_preset(
             "fade_factor": meta["fade_factor"],
         }
 
-    raise ValueError(f"Unknown preset '{name}'. Available: {', '.join(list_all_preset_names(config_dir=config_dir))}")
+    raise ValueError(f"Unknown preset '{name}'. Available: {', '.join(list_all_preset_names(config_dir=config_dir, emit_stderr=emit_stderr))}")
 
 
-def list_all_preset_names(config_dir: Optional[str] = None) -> List[str]:
-    return list(BUILTIN_PRESETS.keys()) + sorted(load_custom_presets(strict=False, config_dir=config_dir).keys())
+def list_all_preset_names(config_dir: Optional[str] = None, emit_stderr: bool = True) -> List[str]:
+    return list(BUILTIN_PRESETS.keys()) + sorted(
+        load_custom_presets(strict=False, config_dir=config_dir, emit_stderr=emit_stderr).keys()
+    )
 
 
 def load_playlists(
     strict: bool = False,
     config_dir: Optional[str] = None,
     warnings_out: Optional[List[str]] = None,
+    emit_stderr: bool = True,
 ) -> Dict[str, dict]:
     path = get_playlists_path(config_dir)
     if not os.path.exists(path):
@@ -561,14 +567,14 @@ def load_playlists(
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         if strict:
             raise ConfigLoadError(path, f"malformed JSON: {exc}") from exc
-        _emit_config_warning(f"Ignoring malformed playlists file '{path}': {exc}", warnings_out)
+        _emit_config_warning(f"Ignoring malformed playlists file '{path}': {exc}", warnings_out, emit_stderr=emit_stderr)
         return {}
 
     if not isinstance(data, dict) or not isinstance(data.get("playlists"), dict):
         reason = "expected top-level JSON object with a 'playlists' object"
         if strict:
             raise ConfigLoadError(path, reason)
-        _emit_config_warning(f"Ignoring schema-broken playlists file '{path}': {reason}", warnings_out)
+        _emit_config_warning(f"Ignoring schema-broken playlists file '{path}': {reason}", warnings_out, emit_stderr=emit_stderr)
         return {}
 
     out: Dict[str, dict] = {}
@@ -577,7 +583,7 @@ def load_playlists(
         if err:
             if strict:
                 raise ConfigLoadError(path, f"malformed playlist entry '{key}': {err}")
-            _emit_config_warning(f"Skipping malformed playlist '{key}' in '{path}': {err}", warnings_out)
+            _emit_config_warning(f"Skipping malformed playlist '{key}' in '{path}': {err}", warnings_out, emit_stderr=emit_stderr)
             continue
         out[key] = entry
     return out
@@ -1058,11 +1064,14 @@ class OrchestratorEngine:
         modifiers: Optional[ModifierSpec] = None,
         transition_sec: float = 3.5,
         clear_playlist: bool = True,
+        emit_stderr: bool = True,
     ):
         transition_sec = _require_finite_float("transition_sec", transition_sec)
         if transition_sec < 0.0:
             raise ValueError("'transition_sec' must be >= 0")
-        base_key, res_variant, res_mods, _meta = resolve_preset(preset_name, variant_override=variant, mod_override=modifiers)
+        base_key, res_variant, res_mods, _meta = resolve_preset(
+            preset_name, variant_override=variant, mod_override=modifiers, emit_stderr=emit_stderr
+        )
         with self._lock:
             if clear_playlist:
                 self.playlist_name = None
@@ -1141,32 +1150,72 @@ class OrchestratorEngine:
 
     # ── Playlist Orchestration ───────────────────────────────────────────────
 
-    def start_playlist(self, playlist_name: str, loop_override: Optional[bool] = None):
-        playlists = load_playlists()
+    def start_playlist(
+        self,
+        playlist_name: str,
+        loop_override: Optional[bool] = None,
+        emit_stderr: bool = True,
+    ):
+        playlists = load_playlists(emit_stderr=emit_stderr)
         if playlist_name not in playlists:
             raise ValueError(f"Unknown playlist '{playlist_name}'")
         pl = playlists[playlist_name]
-        cues = pl.get("cues", [])
+        cues = list(pl.get("cues", []))
         if not cues:
             raise ValueError(f"Playlist '{playlist_name}' has no cues")
+        loop_val = pl.get("loop", True) if loop_override is None else bool(loop_override)
         with self._lock:
-            self.playlist_name = playlist_name
-            self.playlist_cues = list(cues)
-            self.playlist_loop = pl.get("loop", True) if loop_override is None else bool(loop_override)
-            self.cue_index = 0
-            self.cue_elapsed = 0.0
-            self._apply_cue(0, transition_override=2.5)
+            self._apply_cue(
+                0,
+                transition_override=2.5,
+                cues_override=cues,
+                playlist_name_override=playlist_name,
+                loop_override=loop_val,
+                emit_stderr=emit_stderr,
+            )
 
-    def _apply_cue(self, idx: int, transition_override: Optional[float] = None):
-        cue = self.playlist_cues[idx]
-        preset = cue["preset"]
+    def _apply_cue(
+        self,
+        idx: int,
+        transition_override: Optional[float] = None,
+        cues_override: Optional[List[dict]] = None,
+        playlist_name_override: Optional[str] = None,
+        loop_override: Optional[bool] = None,
+        emit_stderr: bool = True,
+    ):
+        cues = cues_override if cues_override is not None else self.playlist_cues
+        pl_name = playlist_name_override if playlist_name_override is not None else self.playlist_name
+        cue = cues[idx]
+        preset = cue.get("preset")
+        if not isinstance(preset, str) or not preset.strip():
+            raise ValueError(f"Playlist '{pl_name}' cue #{idx + 1} is missing a valid preset name")
         variant = cue.get("variant")
         mods = ModifierSpec.from_dict(cue.get("modifiers")) if cue.get("modifiers") else None
-        trans = float(transition_override if transition_override is not None else cue.get("transition_sec", 6.0))
+        trans = _require_finite_float(
+            "transition_sec",
+            transition_override if transition_override is not None else cue.get("transition_sec", 6.0),
+        )
+        dur = _require_finite_float("duration_sec", cue.get("duration_sec", 60.0))
+        if dur <= 0.0:
+            raise ValueError(f"Playlist '{pl_name}' cue #{idx + 1} 'duration_sec' must be > 0")
+        # Validate and load target preset BEFORE mutating playlist cursor/metadata
+        self.load_preset(
+            preset,
+            variant=variant,
+            modifiers=mods,
+            transition_sec=trans,
+            clear_playlist=False,
+            emit_stderr=emit_stderr,
+        )
+        if cues_override is not None:
+            self.playlist_cues = list(cues_override)
+        if playlist_name_override is not None:
+            self.playlist_name = playlist_name_override
+        if loop_override is not None:
+            self.playlist_loop = bool(loop_override)
         self.cue_index = idx
         self.cue_elapsed = 0.0
-        self.cue_duration = max(3.0, float(cue.get("duration_sec", 60.0)))
-        self.load_preset(preset, variant=variant, modifiers=mods, transition_sec=trans, clear_playlist=False)
+        self.cue_duration = max(3.0, dur)
         self.last_status_msg = f"Orchestrating [{self.playlist_name}] cue {idx + 1}/{len(self.playlist_cues)}: {preset}"
 
     def next_cue(self):
@@ -1222,7 +1271,31 @@ class OrchestratorEngine:
                 if self.playlist_cues:
                     self.cue_elapsed += dt
                     if self.cue_elapsed >= self.cue_duration:
-                        self.next_cue()
+                        try:
+                            self.next_cue()
+                        except (ValueError, KeyError, ConfigLoadError) as exc:
+                            # Auto-advance hit a broken/deleted cue preset: try skipping to next valid cue
+                            recovered = False
+                            n_cues = len(self.playlist_cues)
+                            for offset in range(2, n_cues + 1):
+                                cand = self.cue_index + offset
+                                if cand >= n_cues:
+                                    if not self.playlist_loop:
+                                        break
+                                    cand %= n_cues
+                                try:
+                                    self._apply_cue(cand)
+                                    recovered = True
+                                    break
+                                except (ValueError, KeyError, ConfigLoadError):
+                                    continue
+                            if not recovered:
+                                self.playlist_name = None
+                                self.playlist_cues = []
+                                self.cue_index = 0
+                                self.cue_elapsed = 0.0
+                                self.cue_duration = 0.0
+                                self.last_status_msg = f"Playlist stopped (cue error): {exc}"
 
             xfade_p = (
                 clamp(self.xfade_elapsed / max(0.001, self.xfade_duration))

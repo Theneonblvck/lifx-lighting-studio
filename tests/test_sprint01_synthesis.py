@@ -221,6 +221,13 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
                         time.sleep(0.55)
 
                         for fx in (top_fx, bot_fx):
+                            self.assertTrue(
+                                fx.wait_for(
+                                    lambda fixture: len(fixture.frames_510(since_ts=t_mark)) >= 15,
+                                    timeout=2.0,
+                                ),
+                                "Loopback fixture did not receive the expected crossfade frame sample",
+                            )
                             frames = fx.frames_510(since_ts=t_mark)
                             self.assertGreaterEqual(len(frames), 15)
                             for i in range(1, len(frames)):
