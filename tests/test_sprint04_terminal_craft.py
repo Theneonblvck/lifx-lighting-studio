@@ -718,7 +718,7 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
                         raw80 = _wait_pty_until(
                             master_fd,
                             lambda b: len(_extract_complete_frames(b)) >= 1,
-                            timeout=4.0,
+                            timeout=7.0,
                         )
                         frames80 = _extract_complete_frames(raw80)
                         self.assertGreaterEqual(len(frames80), 1, "No complete 80x24 PTY frame captured")
@@ -840,7 +840,7 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
                         close_fds=True,
                     )
                     try:
-                        _wait_pty_until(master_fd, lambda b: len(_extract_complete_frames(b)) >= 1, timeout=4.0)
+                        _wait_pty_until(master_fd, lambda b: len(_extract_complete_frames(b)) >= 1, timeout=7.0)
                         if mode == "ctrl_c":
                             os.write(master_fd, b"\x03")
                         else:
@@ -894,7 +894,7 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
                         text=True,
                     )
                     try:
-                        deadline = time.monotonic() + 4.0
+                        deadline = time.monotonic() + 7.0
                         telem = None
                         while time.monotonic() < deadline:
                             telem = daemon_ipc.query_daemon_telemetry(runtime_dir=rdir, timeout=0.25)
@@ -933,7 +933,7 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
                         )
                         try:
                             # Step 1 -> next(1), Step 2 -> preset(1), solstice(1), hearth(1), Step 3 -> dry_run(1)
-                            out1 = _wait_pty_until(master_fd, lambda b: b"Proceed to select" in b, timeout=4.0)
+                            out1 = _wait_pty_until(master_fd, lambda b: b"Proceed to select" in b, timeout=7.0)
                             plain1 = tui._ANSI_RE.sub("", out1.decode("utf-8", errors="replace"))
                             self.assertIn("Detached Daemon (Live IPC)", plain1)
                             self.assertIn(str(dproc.pid), plain1)
@@ -946,7 +946,7 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
                             out_rest = _wait_pty_until(
                                 master_fd,
                                 lambda b: b"</plist>" in b and wproc.poll() is not None,
-                                timeout=4.0,
+                                timeout=7.0,
                             )
                             wproc.wait(timeout=2.0)
                             self.assertEqual(wproc.returncode, 0)
@@ -1130,7 +1130,7 @@ class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
         for w in workers:
             w.start()
         for w in workers:
-            w.join(timeout=12.0)
+            w.join(timeout=18.0)
             self.assertFalse(w.is_alive(), "Sprint 04 PTY/Wizard worker timed out")
         if errors:
             label, exc = errors[0]

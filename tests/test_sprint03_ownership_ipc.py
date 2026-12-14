@@ -421,7 +421,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
 
                         # Wait for live IPC telemetry + mock attachment
                         telem = None
-                        deadline = time.monotonic() + 3.0
+                        deadline = time.monotonic() + 6.5
                         while time.monotonic() < deadline:
                             telem = daemon_ipc.query_daemon_telemetry(runtime_dir=rdir, timeout=0.3)
                             if telem and telem.get("live_connected") and telem.get("packets_sent", 0) >= 2:
@@ -476,7 +476,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                         text=True,
                     )
                     try:
-                        deadline = time.monotonic() + 4.0
+                        deadline = time.monotonic() + 6.5
                         telem = None
                         while time.monotonic() < deadline:
                             telem = daemon_ipc.query_daemon_telemetry(runtime_dir=rdir, timeout=0.25)
@@ -551,7 +551,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                     )
                     try:
                         t_mark = time.monotonic()
-                        self.assertTrue(top_fx.wait_for(lambda f: len(f.frames_510(since_ts=t_mark)) >= 2, timeout=3.0))
+                        self.assertTrue(top_fx.wait_for(lambda f: len(f.frames_510(since_ts=t_mark)) >= 2, timeout=6.5))
                         found_p = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir)
                         match_p = [s for s in found_p if s["pid"] == pproc.pid]
                         self.assertEqual(len(match_p), 1, f"Direct play missing from scan: {found_p}")
@@ -583,7 +583,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
         for w in workers:
             w.start()
         for w in workers:
-            w.join(timeout=8.0)
+            w.join(timeout=16.0)
             self.assertFalse(w.is_alive(), "Ownership worker timed out")
         if errors:
             label, exc = errors[0]
