@@ -31,7 +31,7 @@ from effects import (
     solstice,
 )
 from tests.mock_lifx import MockLifxFixture
-from tests._parallel import consume_pre_run, pre_run_module
+from tests._parallel import consume_pre_run, parallel_priority, pre_run_module
 
 
 def _frame_max_deltas(frame_a, frame_b):
@@ -80,19 +80,8 @@ def _loopback_cfg(targets=None):
     )
 
 
-_MOD_PREFIX = "tests.test_sprint01_synthesis.TestSprint01SynthesisCraft."
-_MODULE_PARALLEL_TARGETS = (
-    "test_opt01_pause_freeze_all_presets_mid_xfade_and_zero_dt",
-    "test_opt03_mid_crossfade_single_chained_zero_tick_refresh_and_wire",
-    "test_opt06_monsoon_glass_bokeh_bridge_full_stop_pair_sweep",
-    "test_opt07_all_7_presets_and_variants_30s_continuity_and_bounds",
-    "test_opt05_speed_decoupled_output_damping_all_7_presets",
-    "test_opt04_phase_continuous_vertical_lag_and_crossing_continuity",
-)
-
-
 def setUpModule():
-    pre_run_module(__name__, [_MOD_PREFIX + s for s in _MODULE_PARALLEL_TARGETS], max_workers=4)
+    pre_run_module(__name__, max_workers=4)
 
 
 class TestSprint01SynthesisCraft(unittest.TestCase):
@@ -436,6 +425,7 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
                 diff = max(abs(a - b) for a, b in zip(r_slow.comp.shimmer_bri, r_fast.comp.shimmer_bri))
                 self.assertGreater(diff, 1e-4)
 
+    @parallel_priority(55)
     def test_opt06_monsoon_glass_bokeh_bridge_full_stop_pair_sweep(self):
         if consume_pre_run(self):
             return
@@ -501,6 +491,7 @@ class TestSprint01SynthesisCraft(unittest.TestCase):
                 prev_bri = cur_bri
                 prev_rgb = cur_rgb
 
+    @parallel_priority(80)
     def test_opt07_all_7_presets_and_variants_30s_continuity_and_bounds(self):
         if consume_pre_run(self):
             return

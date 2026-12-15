@@ -27,7 +27,9 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from lib.lan_engine import (
+    LiveOwnershipError,
     RGBZoneDamper,
+    UdpMutexLock,
     clamp,
     interp_hsbk,
     run_dry_check,
@@ -151,7 +153,6 @@ class NightSkyRenderer:
 
         bh0, bs0, bb0, bk0 = PURPLE_BASE_HSBK
         two_pi = 2.0 * math.pi
-        denom = float(self.zone_count - 1) if self.zone_count > 1 else 1.0
         sky_breath = 0.5 + 0.5 * math.sin(two_pi * t_sim / 31.0 + self.sky_phase)
 
         raw = []
@@ -222,7 +223,16 @@ def main():
     if args.dry_run:
         run_dry_check("Night Sky", DESCRIPTION, NightSkyRenderer, brightness=args.brightness, speed=args.speed, fps=args.fps)
     else:
-        run_live(brightness=args.brightness, speed=args.speed, fps=args.fps, target=args.device)
+        mutex = UdpMutexLock(kind="fx-script")
+        try:
+            mutex.acquire()
+        except LiveOwnershipError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        try:
+            run_live(brightness=args.brightness, speed=args.speed, fps=args.fps, target=args.device)
+        finally:
+            mutex.release()
 
 
 if __name__ == "__main__":

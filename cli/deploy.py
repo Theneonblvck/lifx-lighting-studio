@@ -1,36 +1,48 @@
 """
-Deployment & Process Orchestration Manager for LIFX Lighting Studio.
+Deployment & Process Orchestration Manager for LIFX Lighting Studio (L4).
 
 Handles:
-  - Detecting active LIFX LAN streamers (including live TUIs, CLI play/orchestrate,
-    detached daemons, standalone scripts, and macOS LaunchAgents) without false positives
-  - Bidirectional flock-backed live ownership markers for safe preview vs live TUIs
-  - Verified-PID graceful SIGTERM -> SIGKILL stop escalation and accurate state cleanup
-  - Isolated runtime directory overrides (LIFX_RUNTIME_DIR) and macOS-safe AF_UNIX paths
-  - Deploying detached background daemons (.runtime/studio.pid + studio.state.json + IPC)
-  - Generating, installing, and uninstalling persistent macOS LaunchAgents
+  - Detecting active LIFX LAN streamers (live TUIs, CLI play/orchestrate,
+    detached daemons, standalone scripts, `-m` module invocations, LaunchAgents)
+  - Bidirectional flock-backed live ownership markers + cross-process UDP 56700 mutex
+  - Verified-PID batched SIGTERM -> SIGKILL stop escalation & accurate state cleanup
+  - Self-owned daemon runtime state (LaunchAgent & KeepAlive parity) with IPC readiness poll
+  - Generating, atomically installing, and uninstalling persistent macOS LaunchAgents
 """
 
 import fcntl
-import hashlib
 import json
 import os
-import plistlib
 import shlex
 import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
-ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RUNTIME_DIR = os.path.join(ROOT_DIR, ".runtime")
+from lib.runtime_io import (
+    LiveOwnershipError,
+    ROOT_DIR,
+    RUNTIME_DIR,
+    UdpMutexLock,
+    atomic_write_bytes as _atomic_write_bytes,
+    atomic_write_json as _atomic_write_json,
+    atomic_write_text as _atomic_write_text,
+    get_live_owners_dir,
+    get_log_file,
+    get_pid_file,
+    get_runtime_dir,
+    get_sock_pointer_file,
+    get_state_file,
+    is_isolated_runtime,
+    resolve_ipc_socket_path,
+    resolve_isolated_flag,
+)
+
 PID_FILE = os.path.join(RUNTIME_DIR, "studio.pid")
 STATE_FILE = os.path.join(RUNTIME_DIR, "studio.state.json")
 LOG_FILE = os.path.join(RUNTIME_DIR, "studio.log")
-SOCK_FILE = os.path.join(RUNTIME_DIR, "studio.sock")
 CLI_ENTRY = os.path.join(ROOT_DIR, "cli", "studio_cli.py")
 
 STUDIO_AGENT_LABEL = "com.lifx-lighting-studio.fx"
@@ -39,25 +51,6 @@ LAUNCH_AGENTS_DIR = os.path.expanduser("~/Library/LaunchAgents")
 STUDIO_PLIST_PATH = os.path.join(LAUNCH_AGENTS_DIR, f"{STUDIO_AGENT_LABEL}.plist")
 LEGACY_PLIST_PATH = os.path.join(LAUNCH_AGENTS_DIR, f"{LEGACY_AGENT_LABEL}.plist")
 AGENT_LOG_PATH = os.path.expanduser("~/Library/Logs/lifx-lighting-studio.log")
-
-STREAMER_SIGNATURES = (
-    "effects/solstice.py",
-    "effects/bioluminescence.py",
-    "effects/aurora_curtain.py",
-    "effects/pendulum_loom.py",
-    "effects/monsoon_glass.py",
-    "effects/stained_prism.py",
-    "effects/zen_tide.py",
-    "effects/studio.py",
-    "effects/afterglow.py",
-    "effects/morning.py",
-    "effects/night_sky.py",
-    "effects/night-sky.py",
-    "ragga_dub_daemon.py",
-    "cli/studio_cli.py play",
-    "cli/studio_cli.py orchestrate",
-    "cli/studio_cli.py _daemon",
-)
 
 _SCRIPT_STREAMER_SUFFIXES = (
     "effects/solstice.py",
@@ -74,6 +67,13 @@ _SCRIPT_STREAMER_SUFFIXES = (
     "effects/night-sky.py",
 )
 
+STREAMER_SIGNATURES = _SCRIPT_STREAMER_SUFFIXES + (
+    "ragga_dub_daemon.py",
+    "cli/studio_cli.py play",
+    "cli/studio_cli.py orchestrate",
+    "cli/studio_cli.py _daemon",
+)
+
 _STUDIO_GLOBAL_VALUE_FLAGS = {"--preset", "--variant", "--playlist", "--fps", "--device"}
 _STUDIO_GLOBAL_BOOL_FLAGS = {"--live", "--preview", "--takeover"}
 _NON_STREAMING_SUBCOMMANDS = {
@@ -86,9 +86,9 @@ _NON_STREAMING_SUBCOMMANDS = {
     "ctl",
     "control",
 }
-_PYTHON_VALUE_FLAGS = {"-W", "-X", "-m"}
+_PYTHON_VALUE_FLAGS = {"-W", "-X"}
 _SHELL_WRAPPERS = {"env", "bash", "sh", "zsh"}
-_MAX_UNIX_SOCK_BYTES = 98
+_SUBPROC_TIMEOUT = 3.0
 _DETACHED_PROCS: List[subprocess.Popen] = []
 
 
@@ -106,92 +106,6 @@ def _reap_detached_procs(target_pids: Optional[set] = None):
     _DETACHED_PROCS[:] = alive
 
 
-# ---------------------------------------------------------------------------
-# Dynamic Runtime Paths & Isolation Helpers
-# ---------------------------------------------------------------------------
-
-
-def get_runtime_dir(runtime_dir: Optional[str] = None) -> str:
-    """Resolve active runtime dir: explicit arg -> LIFX_RUNTIME_DIR -> repo .runtime/."""
-    if runtime_dir:
-        return os.path.abspath(runtime_dir)
-    env_dir = os.environ.get("LIFX_RUNTIME_DIR", "").strip()
-    if env_dir:
-        return os.path.abspath(env_dir)
-    return RUNTIME_DIR
-
-
-def is_isolated_runtime(runtime_dir: Optional[str] = None) -> bool:
-    """Return True when operating in a non-default isolated runtime directory."""
-    resolved = os.path.realpath(get_runtime_dir(runtime_dir))
-    default_real = os.path.realpath(RUNTIME_DIR)
-    return resolved != default_real
-
-
-def get_pid_file(runtime_dir: Optional[str] = None) -> str:
-    return os.path.join(get_runtime_dir(runtime_dir), "studio.pid")
-
-
-def get_state_file(runtime_dir: Optional[str] = None) -> str:
-    return os.path.join(get_runtime_dir(runtime_dir), "studio.state.json")
-
-
-def get_log_file(runtime_dir: Optional[str] = None) -> str:
-    return os.path.join(get_runtime_dir(runtime_dir), "studio.log")
-
-
-def get_live_owners_dir(runtime_dir: Optional[str] = None) -> str:
-    return os.path.join(get_runtime_dir(runtime_dir), "live_owners")
-
-
-def get_sock_pointer_file(runtime_dir: Optional[str] = None) -> str:
-    return os.path.join(get_runtime_dir(runtime_dir), "studio.sock.path")
-
-
-def resolve_ipc_socket_path(runtime_dir: Optional[str] = None) -> str:
-    """Return a deterministic macOS-safe (<= 98 byte) AF_UNIX socket path."""
-    if runtime_dir is None:
-        env_sock = os.environ.get("LIFX_DAEMON_SOCK", "").strip()
-        if env_sock:
-            return env_sock
-    rdir = get_runtime_dir(runtime_dir)
-    real_dir = os.path.realpath(rdir)
-    candidate = os.path.join(real_dir, "studio.sock")
-    if len(candidate.encode("utf-8")) <= _MAX_UNIX_SOCK_BYTES:
-        return candidate
-    digest = hashlib.sha256(real_dir.encode("utf-8")).hexdigest()[:16]
-    return f"/tmp/lifx-studio-{digest}.sock"
-
-
-def _atomic_write_json(path: str, payload: dict):
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, allow_nan=False)
-            fh.write("\n")
-        os.replace(tmp_path, path)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
-
-
-def _atomic_write_text(path: str, text: str):
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".txt", dir=parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp_path, path)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
-
-
 def _current_uid() -> int:
     return os.getuid()
 
@@ -205,18 +119,57 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
-    # Guard against unreaped zombies (state 'Z' in ps) without stealing caller waitpid status
     try:
         st = subprocess.check_output(
             ["/bin/ps", "-p", str(pid), "-o", "stat="],
             text=True,
             stderr=subprocess.DEVNULL,
+            timeout=_SUBPROC_TIMEOUT,
         ).strip()
         if not st or st.startswith("Z"):
             return False
     except Exception:
         pass
     return True
+
+
+def _alive_pids_batch(pids: List[int]) -> Set[int]:
+    """Check liveness of multiple PIDs in a single /bin/ps call (excluding zombies)."""
+    candidates: List[int] = []
+    for pid in pids:
+        if not isinstance(pid, int) or pid <= 0:
+            continue
+        try:
+            os.kill(pid, 0)
+            candidates.append(pid)
+        except PermissionError:
+            candidates.append(pid)
+        except OSError:
+            pass
+    if not candidates:
+        return set()
+    try:
+        out = subprocess.check_output(
+            ["/bin/ps", "-p", ",".join(str(p) for p in candidates), "-o", "pid=,stat="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=_SUBPROC_TIMEOUT,
+        )
+        alive: Set[int] = set()
+        for line in out.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) < 2:
+                continue
+            try:
+                pid_val = int(parts[0])
+            except ValueError:
+                continue
+            stat_str = parts[1].strip()
+            if stat_str and not stat_str.startswith("Z"):
+                alive.add(pid_val)
+        return alive
+    except Exception:
+        return set(candidates)
 
 
 def _read_pid_command(pid: int) -> Optional[str]:
@@ -227,6 +180,7 @@ def _read_pid_command(pid: int) -> Optional[str]:
             ["/bin/ps", "-p", str(pid), "-o", "command="],
             text=True,
             stderr=subprocess.DEVNULL,
+            timeout=_SUBPROC_TIMEOUT,
         ).strip()
         return out if out else None
     except Exception:
@@ -234,38 +188,49 @@ def _read_pid_command(pid: int) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
-# Flock-Backed Live Ownership Markers (Bidirectional Preview <-> Live TUI)
+# Flock-Backed Live Ownership Markers + Cross-Process UDP 56700 Mutex
 # ---------------------------------------------------------------------------
 
 
 class LiveOwnerLock:
-    """Per-process flock-backed marker recording whether this process owns live UDP 56700."""
+    """Per-process ownership marker + exclusive cross-process UDP 56700 flock mutex."""
 
     def __init__(
         self,
         kind: str = "studio-tui",
         runtime_dir: Optional[str] = None,
         command: Optional[str] = None,
+        isolated: Optional[bool] = None,
     ):
         self.kind = kind
         self.runtime_dir = get_runtime_dir(runtime_dir)
+        self.isolated = isolated
         self.pid = os.getpid()
         self.command = command or _read_pid_command(self.pid) or " ".join(sys.argv)
         self.path = os.path.join(get_live_owners_dir(self.runtime_dir), f"{self.pid}.json")
         self._fh = None
+        self._udp_mutex = UdpMutexLock(kind=kind, runtime_dir=self.runtime_dir, isolated=isolated)
         self.live = False
 
     def set_live(self, live: bool):
+        want_live = bool(live)
+        if want_live:
+            self._udp_mutex.acquire()
+
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         if self._fh is None:
-            fh = open(self.path, "a+", encoding="utf-8")
+            fd_open = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+            fh = os.fdopen(fd_open, "r+b", buffering=0)
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 fh.close()
+                if want_live:
+                    self._udp_mutex.release()
                 raise
             self._fh = fh
-        self.live = bool(live)
+
+        self.live = want_live
         payload = {
             "pid": self.pid,
             "kind": self.kind,
@@ -273,13 +238,18 @@ class LiveOwnerLock:
             "command": self.command,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
-        self._fh.seek(0)
-        self._fh.truncate()
-        json.dump(payload, self._fh)
-        self._fh.write("\n")
-        self._fh.flush()
+        # Write full bytes before ftruncate so concurrent readers never observe an empty file
+        raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        fd = self._fh.fileno()
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, raw)
+        os.ftruncate(fd, len(raw))
+
+        if not want_live:
+            self._udp_mutex.release()
 
     def release(self):
+        self._udp_mutex.release()
         fh = self._fh
         self._fh = None
         self.live = False
@@ -321,11 +291,11 @@ def _read_live_owner_records(runtime_dir: Optional[str] = None, prune_stale: boo
         if not fname.endswith(".json"):
             continue
         full = os.path.join(owners_dir, fname)
+        raw = ""
         try:
             with open(full, "rb") as probe:
                 try:
                     fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    # Acquired lock => owning process is dead or released; stale file!
                     try:
                         fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
                     except OSError:
@@ -339,6 +309,10 @@ def _read_live_owner_records(runtime_dir: Optional[str] = None, prune_stale: boo
                 except BlockingIOError:
                     pass
                 raw = probe.read().decode("utf-8", errors="replace").strip()
+                if not raw:
+                    time.sleep(0.005)
+                    probe.seek(0)
+                    raw = probe.read().decode("utf-8", errors="replace").strip()
         except OSError:
             continue
 
@@ -371,12 +345,25 @@ def _normalize_path_token(token: str) -> str:
     return token.replace("\\", "/")
 
 
+def _classify_module_name(mod_name: str) -> Optional[str]:
+    clean = mod_name.strip()
+    if clean in ("cli.studio_cli", "studio_cli"):
+        return "studio_cli"
+    if clean == "ragga_dub_daemon":
+        return "legacy_daemon"
+    if clean.startswith("effects."):
+        leaf = clean.split(".", 1)[1]
+        if f"effects/{leaf}.py" in _SCRIPT_STREAMER_SUFFIXES:
+            return "fx_script"
+    return None
+
+
 def classify_streamer_command(cmd: str) -> Optional[str]:
     """Classify a process command string as a live LIFX streamer kind or None.
 
     Returns one of: 'studio-daemon', 'studio-tui', 'legacy-daemon', 'fx-script', or None.
-    Handles both '--flag value' and '--flag=value', rejects non-Python editors/tools,
-    excludes non-streaming CLI subcommands, '--preview', '--dry-run', '--list', and '--help'.
+    Supports both script paths and `python3 -m <module>` invocations; excludes non-streaming
+    CLI subcommands, '--preview', '--dry-run', '--list', and '--help'.
     """
     if not cmd or not cmd.strip():
         return None
@@ -387,7 +374,6 @@ def classify_streamer_command(cmd: str) -> Optional[str]:
     if not tokens:
         return None
 
-    # Unwrap shell/env wrappers (e.g., `/usr/bin/env python3 ...`, `/bin/bash .../lifx-studio ...`)
     idx = 0
     while idx < len(tokens):
         base = os.path.basename(tokens[idx]).lower()
@@ -407,20 +393,30 @@ def classify_streamer_command(cmd: str) -> Optional[str]:
     if not is_launcher and not is_python:
         return None
 
+    script_kind: Optional[str] = None
     if is_launcher:
         script_kind = "studio_cli"
         rest = tokens[idx + 1 :]
     else:
-        # Advance past Python interpreter options to find the executed script path
         i = idx + 1
+        rest = []
         while i < len(tokens):
             tok = tokens[i]
             if tok == "--":
                 i += 1
                 break
             if tok == "-c":
-                # Inline python one-liner (not a script streamer)
                 return None
+            if tok == "-m":
+                if i + 1 >= len(tokens):
+                    return None
+                script_kind = _classify_module_name(tokens[i + 1])
+                rest = tokens[i + 2 :]
+                break
+            if tok.startswith("-m") and len(tok) > 2:
+                script_kind = _classify_module_name(tok[2:])
+                rest = tokens[i + 1 :]
+                break
             if tok in _PYTHON_VALUE_FLAGS:
                 i += 2
                 continue
@@ -431,21 +427,21 @@ def classify_streamer_command(cmd: str) -> Optional[str]:
                 i += 1
                 continue
             break
-        if i >= len(tokens):
-            return None
-        script = _normalize_path_token(tokens[i])
-        rest = tokens[i + 1 :]
 
-        if script.endswith("cli/studio_cli.py") or script == "studio_cli.py":
-            script_kind = "studio_cli"
-        elif script.endswith("ragga_dub_daemon.py") or os.path.basename(script) == "ragga_dub_daemon.py":
-            script_kind = "legacy_daemon"
-        elif any(script.endswith(suf) for suf in _SCRIPT_STREAMER_SUFFIXES):
-            script_kind = "fx_script"
-        else:
-            return None
+        if script_kind is None:
+            if i >= len(tokens):
+                return None
+            script = _normalize_path_token(tokens[i])
+            rest = tokens[i + 1 :]
+            if script.endswith("cli/studio_cli.py") or script == "studio_cli.py":
+                script_kind = "studio_cli"
+            elif script.endswith("ragga_dub_daemon.py") or os.path.basename(script) == "ragga_dub_daemon.py":
+                script_kind = "legacy_daemon"
+            elif any(script.endswith(suf) for suf in _SCRIPT_STREAMER_SUFFIXES):
+                script_kind = "fx_script"
+            else:
+                return None
 
-    # Universal non-streaming flags across all scripts
     for tok in rest:
         if tok in ("--dry-run", "--list", "-h", "--help"):
             return None
@@ -453,11 +449,8 @@ def classify_streamer_command(cmd: str) -> Optional[str]:
     if script_kind == "legacy_daemon":
         return "legacy-daemon"
     if script_kind == "fx_script":
-        if "--preview" in rest:
-            return None
-        return "fx-script"
+        return None if "--preview" in rest else "fx-script"
 
-    # Parse cli/studio_cli.py global options + optional subcommand
     has_preview = False
     subcmd = None
     j = 0
@@ -490,9 +483,7 @@ def classify_streamer_command(cmd: str) -> Optional[str]:
     if subcmd == "_daemon":
         return "studio-daemon"
     if subcmd in ("play", "orchestrate"):
-        if "--preview" in rest:
-            return None
-        return "fx-script"
+        return None if "--preview" in rest else "fx-script"
     if subcmd in _NON_STREAMING_SUBCOMMANDS:
         return None
     if subcmd is None:
@@ -505,10 +496,7 @@ def verify_streamer_pid(
     expected_kind: Optional[str] = None,
     runtime_dir: Optional[str] = None,
 ) -> Optional[str]:
-    """Verify a PID is alive and genuinely represents a LIFX streamer (prevents PID-reuse kills).
-
-    Returns the verified live command string, or None if dead / unrelated process.
-    """
+    """Verify a PID is alive and genuinely represents a LIFX streamer (prevents PID-reuse kills)."""
     cmd = _read_pid_command(pid)
     if not cmd:
         return None
@@ -518,7 +506,6 @@ def verify_streamer_pid(
         if expected_kind is None or kind == expected_kind:
             return cmd
 
-    # Also check active flock-held LiveOwnerLock(live=True) with matching command
     owners = _read_live_owner_records(runtime_dir=runtime_dir, prune_stale=False)
     rec = owners.get(pid)
     if rec and rec.get("live") is True:
@@ -546,16 +533,17 @@ def scan_running_streamers(
     exclude_pid: Optional[int] = None,
     runtime_dir: Optional[str] = None,
     ps_lines: Optional[List[str]] = None,
+    isolated: Optional[bool] = None,
 ) -> List[dict]:
     """Return active local processes streaming to LIFX LAN fixtures."""
     my_pid = os.getpid() if exclude_pid is None else exclude_pid
-    isolated = is_isolated_runtime(runtime_dir) if ps_lines is None else False
+    eff_isolated = resolve_isolated_flag(runtime_dir, isolated) if ps_lines is None else False
     rdir = get_runtime_dir(runtime_dir)
     real_rdir = os.path.realpath(rdir)
     owners = _read_live_owner_records(runtime_dir=runtime_dir, prune_stale=True)
 
     tracked_pids = set(owners.keys())
-    if isolated:
+    if eff_isolated:
         tpid = _read_tracked_pid(runtime_dir)
         if tpid is not None:
             tracked_pids.add(tpid)
@@ -569,6 +557,7 @@ def scan_running_streamers(
                 ["/bin/ps", "-axo", "pid=,ppid=,etime=,command="],
                 text=True,
                 stderr=subprocess.DEVNULL,
+                timeout=_SUBPROC_TIMEOUT,
             )
             lines = out.splitlines()
         except Exception:
@@ -593,15 +582,13 @@ def scan_running_streamers(
         if pid == my_pid:
             continue
 
-        # In isolated test mode, strictly scope to tracked PIDs or commands referencing runtime_dir
-        if isolated:
+        if eff_isolated:
             if pid not in tracked_pids and rdir not in cmd and real_rdir not in cmd:
                 continue
 
         owner = owners.get(pid)
         if owner is not None:
             if owner.get("live") is False:
-                # Explicitly stepped down to safe preview mode -> exclude
                 continue
             if owner.get("live") is True:
                 found_by_pid[pid] = {
@@ -623,7 +610,6 @@ def scan_running_streamers(
                 "command": cmd,
             }
 
-    # Include any flock-held LiveOwnerLock(live=True) not already present in ps_lines
     for pid, owner in owners.items():
         if pid == my_pid or pid in found_by_pid or owner.get("live") is not True:
             continue
@@ -640,7 +626,7 @@ def scan_running_streamers(
 
 
 # ---------------------------------------------------------------------------
-# LaunchAgent & Daemon State Inspection
+# LaunchAgent & Self-Owned Daemon State Management
 # ---------------------------------------------------------------------------
 
 
@@ -648,7 +634,12 @@ def launchagent_status() -> Dict[str, dict]:
     """Inspect loaded launchd jobs and plist files for studio and legacy LIFX agents."""
     loaded = {}
     try:
-        out = subprocess.check_output(["/bin/launchctl", "list"], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(
+            ["/bin/launchctl", "list"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=_SUBPROC_TIMEOUT,
+        )
         for line in out.splitlines():
             cols = line.split("\t")
             if len(cols) >= 3:
@@ -696,15 +687,64 @@ def read_daemon_state(runtime_dir: Optional[str] = None) -> Optional[dict]:
     return state
 
 
+def write_daemon_runtime_state(
+    mode: str,
+    target_name: str,
+    variant: Optional[str] = None,
+    modifiers: Optional[dict] = None,
+    fps: float = 20.0,
+    device: str = "all",
+    loop: bool = True,
+    runtime_dir: Optional[str] = None,
+    sock_path: Optional[str] = None,
+    pid: Optional[int] = None,
+) -> dict:
+    """Atomically write self-owned studio.pid + studio.state.json (parity for daemon & LaunchAgent)."""
+    rdir = get_runtime_dir(runtime_dir)
+    os.makedirs(rdir, exist_ok=True)
+    eff_pid = os.getpid() if pid is None else int(pid)
+    eff_sock = sock_path or resolve_ipc_socket_path(rdir)
+    state = {
+        "pid": eff_pid,
+        "running": True,
+        "alive": True,
+        "mode": mode,
+        "target": target_name,
+        "variant": variant,
+        "modifiers": modifiers or {},
+        "fps": fps,
+        "device": device,
+        "loop": bool(loop),
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "log_file": get_log_file(rdir),
+        "socket": eff_sock,
+    }
+    _atomic_write_json(get_state_file(rdir), state)
+    _atomic_write_text(get_pid_file(rdir), f"{eff_pid}\n")
+    return state
+
+
 def _cleanup_dead_socket(runtime_dir: Optional[str] = None):
-    sock_path = resolve_ipc_socket_path(runtime_dir)
-    if os.path.lexists(sock_path):
+    candidates: List[str] = [resolve_ipc_socket_path(runtime_dir)]
+    ptr = get_sock_pointer_file(runtime_dir)
+    pointed = ""
+    if os.path.exists(ptr):
+        try:
+            with open(ptr, "r", encoding="utf-8") as fh:
+                pointed = fh.read().strip()
+            if pointed and pointed not in candidates:
+                candidates.append(pointed)
+        except OSError:
+            pass
+
+    for sock_path in candidates:
+        if not os.path.lexists(sock_path):
+            continue
         probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         probe.settimeout(0.15)
         try:
             probe.connect(sock_path)
-            # Active listener — leave socket alone!
-            return
+            return  # Active listener — leave socket and pointer alone
         except OSError:
             try:
                 os.unlink(sock_path)
@@ -715,8 +755,8 @@ def _cleanup_dead_socket(runtime_dir: Optional[str] = None):
                 probe.close()
             except OSError:
                 pass
-    ptr = get_sock_pointer_file(runtime_dir)
-    if os.path.exists(ptr) and not os.path.exists(sock_path):
+
+    if os.path.exists(ptr) and (not pointed or not os.path.exists(pointed)):
         try:
             os.unlink(ptr)
         except OSError:
@@ -724,7 +764,7 @@ def _cleanup_dead_socket(runtime_dir: Optional[str] = None):
 
 
 def mark_daemon_stopped(runtime_dir: Optional[str] = None, only_if_pid: Optional[int] = None):
-    """Clear stale studio.pid, remove dead socket, and update studio.state.json accurately."""
+    """Clear stale studio.pid, remove dead socket/pointer, and update studio.state.json."""
     pid_file = get_pid_file(runtime_dir)
     state_file = get_state_file(runtime_dir)
     tracked_pid = _read_tracked_pid(runtime_dir)
@@ -732,8 +772,7 @@ def mark_daemon_stopped(runtime_dir: Optional[str] = None, only_if_pid: Optional
     state_pid = state.get("pid") if isinstance(state, dict) else None
 
     if only_if_pid is not None:
-        matches_pid = (tracked_pid == only_if_pid) or (state_pid == only_if_pid)
-        if not matches_pid:
+        if tracked_pid != only_if_pid and state_pid != only_if_pid:
             return
 
     if os.path.exists(pid_file):
@@ -758,18 +797,22 @@ def mark_daemon_stopped(runtime_dir: Optional[str] = None, only_if_pid: Optional
 
 
 # ---------------------------------------------------------------------------
-# Conflict Stopping (Verified PIDs + SIGTERM -> SIGKILL Escalation)
+# Conflict Stopping (Verified PIDs + Batched Poll + SIGTERM -> SIGKILL)
 # ---------------------------------------------------------------------------
 
 
 def _bootout_agent(label: str) -> bool:
     uid = _current_uid()
-    res = subprocess.run(
-        ["/bin/launchctl", "bootout", f"gui/{uid}/{label}"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return res.returncode == 0
+    try:
+        res = subprocess.run(
+            ["/bin/launchctl", "bootout", f"gui/{uid}/{label}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_SUBPROC_TIMEOUT,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
 
 
 def stop_conflicting_streamers(
@@ -778,19 +821,20 @@ def stop_conflicting_streamers(
     runtime_dir: Optional[str] = None,
     grace_timeout: float = 1.5,
     kill_timeout: float = 0.6,
+    isolated: Optional[bool] = None,
 ) -> List[str]:
     """Gracefully stop verified LIFX streamers, escalating stubborn PIDs to SIGKILL."""
     actions: List[str] = []
-    isolated = is_isolated_runtime(runtime_dir)
+    eff_isolated = resolve_isolated_flag(runtime_dir, isolated)
 
-    if unload_agents and not isolated:
+    if unload_agents and not eff_isolated:
         agents = launchagent_status()
         for label in (STUDIO_AGENT_LABEL, LEGACY_AGENT_LABEL):
             if agents[label]["loaded"]:
                 _bootout_agent(label)
                 actions.append(f"Unloaded LaunchAgent {label}")
 
-    streamers = scan_running_streamers(exclude_pid=exclude_pid, runtime_dir=runtime_dir)
+    streamers = scan_running_streamers(exclude_pid=exclude_pid, runtime_dir=runtime_dir, isolated=eff_isolated)
     targets: Dict[int, dict] = {}
     for proc in streamers:
         pid = proc["pid"]
@@ -803,21 +847,19 @@ def stop_conflicting_streamers(
         except OSError:
             pass
 
-    # Phase 1: bounded SIGTERM settle wait so streamers can send final resting frames
     if targets:
+        target_list = list(targets.keys())
         deadline = time.monotonic() + max(0.05, float(grace_timeout))
         while time.monotonic() < deadline:
             _reap_detached_procs()
-            survivors = [p for p in targets if _pid_alive(p)]
-            if not survivors:
+            if not _alive_pids_batch(target_list):
                 break
             time.sleep(0.05)
 
-        # Phase 2: re-verify any stubborn survivors and escalate to SIGKILL
         _reap_detached_procs()
-        survivors = [p for p in targets if _pid_alive(p)]
-        killed_pids = []
-        for pid in survivors:
+        survivors = _alive_pids_batch(target_list)
+        killed_pids: List[int] = []
+        for pid in sorted(survivors):
             if verify_streamer_pid(pid, runtime_dir=runtime_dir) is None:
                 continue
             try:
@@ -831,7 +873,7 @@ def stop_conflicting_streamers(
             k_deadline = time.monotonic() + max(0.05, float(kill_timeout))
             while time.monotonic() < k_deadline:
                 _reap_detached_procs()
-                if not any(_pid_alive(p) for p in killed_pids):
+                if not _alive_pids_batch(killed_pids):
                     break
                 time.sleep(0.03)
 
@@ -839,7 +881,6 @@ def stop_conflicting_streamers(
     else:
         _reap_detached_procs()
 
-    # Always clean up stale/dead daemon metadata (even if daemon previously died via SIGKILL)
     tracked_pid = _read_tracked_pid(runtime_dir)
     if tracked_pid is not None and verify_streamer_pid(tracked_pid, expected_kind="studio-daemon", runtime_dir=runtime_dir) is None:
         mark_daemon_stopped(runtime_dir=runtime_dir)
@@ -893,13 +934,17 @@ def deploy_background_daemon(
     exclude_pid: Optional[int] = None,
     runtime_dir: Optional[str] = None,
     config_dir: Optional[str] = None,
+    isolated: Optional[bool] = None,
+    readiness_timeout: float = 4.0,
 ) -> Tuple[bool, str, Optional[int]]:
-    """Launch a detached background FX streamer and verify it stays alive."""
+    """Launch a detached background FX streamer and poll IPC readiness until online."""
+    from lib.daemon_ipc import query_daemon_telemetry
+
     rdir = get_runtime_dir(runtime_dir)
     os.makedirs(rdir, exist_ok=True)
     my_exclude = os.getpid() if exclude_pid is None else exclude_pid
     stopped = (
-        stop_conflicting_streamers(exclude_pid=my_exclude, unload_agents=True, runtime_dir=rdir)
+        stop_conflicting_streamers(exclude_pid=my_exclude, unload_agents=True, runtime_dir=rdir, isolated=isolated)
         if stop_existing
         else []
     )
@@ -908,7 +953,6 @@ def deploy_background_daemon(
     log_file = get_log_file(rdir)
     pid_file = get_pid_file(rdir)
     state_file = get_state_file(rdir)
-    sock_path = resolve_ipc_socket_path(rdir)
 
     child_env = os.environ.copy()
     if runtime_dir is not None or is_isolated_runtime(rdir):
@@ -929,30 +973,25 @@ def deploy_background_daemon(
             start_new_session=True,
         )
 
-    time.sleep(0.35)
+    deadline = time.monotonic() + max(0.5, float(readiness_timeout))
+    ready = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False, f"Daemon exited immediately with code {proc.returncode}; inspect {log_file}", None
+        telem = query_daemon_telemetry(runtime_dir=rdir, timeout=0.15)
+        if telem and telem.get("pid") == proc.pid and os.path.exists(pid_file) and os.path.exists(state_file):
+            ready = True
+            break
+        time.sleep(0.02)
+
     if proc.poll() is not None:
         return False, f"Daemon exited immediately with code {proc.returncode}; inspect {log_file}", None
 
     _reap_detached_procs()
     _DETACHED_PROCS.append(proc)
 
-    _atomic_write_text(pid_file, f"{proc.pid}\n")
-    state = {
-        "pid": proc.pid,
-        "running": True,
-        "alive": True,
-        "mode": mode,
-        "target": target_name,
-        "variant": variant,
-        "modifiers": modifiers or {},
-        "fps": fps,
-        "device": device,
-        "loop": loop,
-        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "log_file": log_file,
-        "socket": sock_path,
-    }
-    _atomic_write_json(state_file, state)
+    if not ready:
+        return False, f"Daemon PID {proc.pid} started but IPC did not become ready within {readiness_timeout:.1f}s; inspect {log_file}", None
 
     note = f" (cleared {len(stopped)} prior streamer)" if stopped else ""
     return True, f"Deployed background daemon PID {proc.pid} -> {mode}:{target_name}{note}", proc.pid
@@ -968,6 +1007,8 @@ def build_launchagent_plist(
     loop: bool = True,
 ) -> bytes:
     """Serialize a clean macOS LaunchAgent XML plist for persistent boot/keepalive streaming."""
+    import plistlib
+
     plist_obj = {
         "Label": STUDIO_AGENT_LABEL,
         "ProgramArguments": build_daemon_argv(mode, target_name, variant=variant, modifiers=modifiers, fps=fps, device=device, loop=loop),
@@ -993,27 +1034,36 @@ def install_launchagent(
     dry_run: bool = False,
     exclude_pid: Optional[int] = None,
     runtime_dir: Optional[str] = None,
+    isolated: Optional[bool] = None,
 ) -> Tuple[bool, str]:
-    """Write and bootstrap ~/Library/LaunchAgents/com.lifx-lighting-studio.fx.plist."""
+    """Atomically write and bootstrap ~/Library/LaunchAgents/com.lifx-lighting-studio.fx.plist."""
     plist_bytes = build_launchagent_plist(mode, target_name, variant=variant, modifiers=modifiers, fps=fps, device=device, loop=loop)
     if dry_run:
         return True, plist_bytes.decode("utf-8")
 
     my_exclude = os.getpid() if exclude_pid is None else exclude_pid
-    stop_conflicting_streamers(exclude_pid=my_exclude, unload_agents=True, runtime_dir=runtime_dir)
+    stop_conflicting_streamers(exclude_pid=my_exclude, unload_agents=True, runtime_dir=runtime_dir, isolated=isolated)
     os.makedirs(LAUNCH_AGENTS_DIR, exist_ok=True)
-    with open(STUDIO_PLIST_PATH, "wb") as fh:
-        fh.write(plist_bytes)
+    _atomic_write_bytes(STUDIO_PLIST_PATH, plist_bytes)
 
     uid = _current_uid()
-    res = subprocess.run(
-        ["/bin/launchctl", "bootstrap", f"gui/{uid}", STUDIO_PLIST_PATH],
-        capture_output=True,
-        text=True,
-    )
-    if res.returncode != 0:
-        return False, f"launchctl bootstrap failed ({res.returncode}): {res.stderr.strip()}"
-    return True, f"Installed & started LaunchAgent {STUDIO_AGENT_LABEL} -> {mode}:{target_name}"
+    last_err = ""
+    for attempt in range(3):
+        try:
+            res = subprocess.run(
+                ["/bin/launchctl", "bootstrap", f"gui/{uid}", STUDIO_PLIST_PATH],
+                capture_output=True,
+                text=True,
+                timeout=_SUBPROC_TIMEOUT,
+            )
+            if res.returncode == 0:
+                return True, f"Installed & started LaunchAgent {STUDIO_AGENT_LABEL} -> {mode}:{target_name}"
+            last_err = f"({res.returncode}): {res.stderr.strip()}"
+        except Exception as exc:
+            last_err = str(exc)
+        if attempt < 2:
+            time.sleep(0.1)
+    return False, f"launchctl bootstrap failed {last_err}"
 
 
 def uninstall_launchagent(remove_plist: bool = True) -> Tuple[bool, str]:

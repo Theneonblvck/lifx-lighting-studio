@@ -130,13 +130,20 @@ lifx-lighting-studio/
 ├── docs/
 │   └── CLI-MANUAL.md             # Complete CLI, TUI, Wizard, IPC, Deployment & Schema Manual
 ├── cli/
-│   ├── studio_cli.py             # Top-level subcommand router (incl. ctl/control) & live hardware probe
-│   ├── tui.py                    # Responsive 80x24+ 24-bit TrueColor TUI, KeyDecoder & :command bar
+│   ├── term.py                   # Single-source ANSI palette, Unicode width primitives, widgets & KeyDecoder
+│   ├── tui_view.py               # Pure responsive 80x24+ TrueColor dashboard renderer & StudioUIState
+│   ├── tui.py                    # Raw alternate-screen TUI controller, unbuffered modals & :command bar
 │   ├── wizard.py                 # 4-track guided interactive wizard (mood, fx, show, deploy)
-│   └── deploy.py                 # LiveOwnerLock, streamer scanner, SIGTERM->SIGKILL handoff & daemon/LaunchAgent manager
+│   ├── deploy.py                 # LiveOwnerLock (+ udp56700.lock mutex), streamer guard, daemon & LaunchAgent manager
+│   └── studio_cli.py             # Unified CLI parser & subcommand router (incl. ctl/control)
 ├── lib/
-│   ├── lan_engine.py             # Zero-dep UDP 56700 binary protocol, devices.yaml parser, loopback guard, dampers
-│   ├── fx_registry.py            # Single-source 9-preset registry, ModifierSpec, C2 CrossDissolveEngine, OrchestratorEngine
+│   ├── runtime_io.py             # Atomic writers, finite validators, 0700 per-UID /tmp & udp56700.lock mutex
+│   ├── lan_color.py              # HSBK/RGB math, dampers, ModifierSpec, cross_dissolve_zones & static preset metadata
+│   ├── device_config.py          # Stdlib quote-aware config/devices.yaml parser & virtual fixtures
+│   ├── lan_protocol.py           # TransportConfig, loopback guard, binary codecs, discovery & bounds-checked 511/512 readback
+│   ├── lan_engine.py             # Unified monotonic FramePacer + LiveTransportSession, run_dry_check, run_live_effect, standard_cli
+│   ├── fx_store.py               # Stat/mtime-cached custom preset & playlist CRUD with normalized lookup fallback
+│   ├── fx_registry.py            # Lazy 9-preset BUILTIN_PRESETS registry, _FrozenFrameSlot & OrchestratorEngine
 │   ├── daemon_ipc.py             # Zero-dep AF_UNIX JSON-line daemon telemetry & hot control server/client
 │   └── lights.py                 # Legacy lifxlan utility primitives (for effects/morning.py)
 ├── effects/
@@ -157,14 +164,16 @@ lifx-lighting-studio/
 │   ├── custom_presets.json       # User-saved custom modified presets
 │   └── playlists.json            # Multi-cue orchestration playlists
 └── tests/
-    ├── mock_lifx.py              # Loopback UDP 24-zone LIFX MultiZone protocol simulator
-    ├── _parallel.py              # Stdlib-only staggered multi-process test runner
+    ├── mock_lifx.py              # Loopback UDP MultiZone protocol simulator
+    ├── _helpers.py               # Shared loopback config, CLI runner & optical delta helpers
+    ├── _parallel.py              # Decorator-driven 2-phase work-stealing stdlib test runner
     ├── test_sprint01_config_transport.py
     ├── test_sprint01_synthesis.py
     ├── test_sprint02_ports.py
     ├── test_sprint03_ownership_ipc.py
     ├── test_sprint04_terminal_craft.py
-    └── test_sprint05_e2e_docs.py
+    ├── test_sprint05_e2e_docs.py
+    └── test_post_autobuild_hardening.py
 ```
 
 ---

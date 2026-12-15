@@ -30,7 +30,7 @@ from cli import deploy, studio_cli, tui, wizard
 from effects import afterglow, night_sky, studio as effects_studio
 from lib import fx_registry, lan_engine
 from tests.mock_lifx import MockLifxFixture, assert_valid_lifx_header
-from tests._parallel import consume_pre_run, pre_run_module
+from tests._parallel import consume_pre_run, fork_heavy, parallel_priority, pre_run_module
 
 PYTHON = "/usr/bin/python3"
 
@@ -150,26 +150,14 @@ def _run_concurrent_subprocesses(specs, timeout=20):
     return results
 
 
-_MOD_PREFIX = "tests.test_sprint02_ports."
-_MODULE_PARALLEL_TARGETS = (
-    "TestSprint02ZeroDepAndCLI.test_dep02_and_dep04_isolated_imports_cli_defaults_and_variant_validation",
-    "TestSprint02StudioIntegrationAndLoopbackWire.test_int01_int02_int03_int04_full_studio_integration",
-    "TestSprint02StudioIntegrationAndLoopbackWire.test_net01_loopback_udp_wire_standalone_subprocesses_and_lowtide_floor",
-    "TestSprint02AfterglowOptics.test_ag02_lowtide_5h_arc_dimming_slowdown_violet_and_c1_boundary",
-    "TestSprint02NightSkyOptics.test_ns02_zero_step_pops_and_zero_muddy_green_across_speeds",
-    "TestSprint02AfterglowOptics.test_ag03_per_variant_palettes_smoothness_and_swell_lifecycle",
-    "TestSprint02AfterglowOptics.test_ag04_pause_freeze_speed_decoupled_damping_and_crossfade",
-    "TestSprint02NightSkyOptics.test_ns03_pause_freeze_wall_dt_damping_and_crossfade",
-    "TestSprint02NightSkyOptics.test_ns01_twilight_base_star_contrast_startup_unsynced_and_zone_counts",
-    "TestSprint02AfterglowOptics.test_ag01_unsynced_top_bottom_t0_motion_and_zone_counts",
-)
 def setUpModule():
-    pre_run_module(__name__, [_MOD_PREFIX + s for s in _MODULE_PARALLEL_TARGETS], max_workers=4)
+    pre_run_module(__name__, max_workers=4)
 
 
 class TestSprint02ZeroDepAndCLI(unittest.TestCase):
     """Group A: Zero-dep discipline, import safety & CLI compatibility."""
 
+    @parallel_priority(55)
     def test_dep01_zero_lifxlan_or_third_party_imports(self):
         if consume_pre_run(self):
             return
@@ -216,6 +204,7 @@ class TestSprint02ZeroDepAndCLI(unittest.TestCase):
         self.assertEqual(diff.returncode, 0)
         self.assertEqual(diff.stdout.strip(), "", "effects/morning.py must remain untouched")
 
+    @fork_heavy(priority=90)
     def test_dep02_and_dep04_isolated_imports_cli_defaults_and_variant_validation(self):
         if consume_pre_run(self):
             return
@@ -526,6 +515,7 @@ class TestSprint02AfterglowOptics(unittest.TestCase):
             self.assertLessEqual(db, 0.015, f"5h boundary dBri={db:.5f}")
             prev = cur
 
+    @parallel_priority(80)
     def test_ag03_per_variant_palettes_smoothness_and_swell_lifecycle(self):
         if consume_pre_run(self):
             return
@@ -773,6 +763,7 @@ class TestSprint02NightSkyOptics(unittest.TestCase):
             rz = night_sky.NightSkyRenderer(zc, "bottom", 0)
             self.assertEqual(len(rz.render_hsbk(0.5, 0.05)), zc)
 
+    @parallel_priority(80)
     def test_ns02_zero_step_pops_and_zero_muddy_green_across_speeds(self):
         if consume_pre_run(self):
             return

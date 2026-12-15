@@ -1,18 +1,11 @@
 """
-Stdlib-only dynamic work-stealing multi-process test pre-runner for independent unittest legs.
+Stdlib-only decorator-driven 2-phase work-stealing test pre-runner.
 
-Runs independent unittest methods across persistent isolated
-`/usr/bin/python3 -W error::ResourceWarning` child worker processes (avoiding both
-per-method interpreter startup overhead and multiprocessing semaphore
-ResourceWarnings) while preserving every individual test method name,
-assertion, and failure traceback verbatim.
-
-Strict wire-jitter tests (`test_net06_and_net07`, `test_ipc01_ipc02`, and
-`test_e2e01_boot_delayed_daemon_lifecycle_status_ctl_optical_shift_and_stop`)
-are intentionally excluded so they always run solo with zero background worker
-contention. Dynamic work-stealing eliminates lane-straggler tails while capping
-concurrent multi-subprocess tests (1 at t=0, max 2 steady-state) to prevent
-fork thundering herds on 4-core hosts.
+Phase 1 discovers all pooled unittest methods dynamically (any test invoking
+`consume_pre_run` without `@solo_timing`), packs `@fork_heavy` tests first with
+bounded concurrency (1 at t=0..0.6s, max 2 steady-state), and joins all child
+workers strictly before Phase 2 lets unittest execute `@solo_timing` wire-rate
+and jitter tests completely solo.
 """
 
 import gc
@@ -23,77 +16,37 @@ import sys
 import threading
 import time
 import unittest
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIRECT_ENV_VAR = "LIFX_TEST_DIRECT"
 _JSON_MARKER = "__PARALLEL_BATCH_JSON__:"
 
-# Fork-heavy multi-subprocess tests: staggered (1 at t=0, max 2 concurrent) so
-# macOS cold-start forks never saturate 4-core hosts simultaneously.
-_FORK_HEAVY_TARGETS = frozenset((
-    "tests.test_sprint03_ownership_ipc.TestSprint03ProcessOwnership.test_own02_and_own04_escalation_pid_reuse_dead_cleanup_and_isolated_deploy",
-    "tests.test_sprint04_terminal_craft.TestSprint04RealPTYAndWizardSuite.test_pty_parallel_tui_resize_fuzz_restore_daemon_and_wizard_4_tracks",
-    "tests.test_sprint05_e2e_docs.TestSprint05StandaloneAndCLISurface.test_e2e02_standalone_zero_dep_effects_and_cli_surface_smoke",
-    "tests.test_sprint02_ports.TestSprint02ZeroDepAndCLI.test_dep02_and_dep04_isolated_imports_cli_defaults_and_variant_validation",
-    "tests.test_sprint01_config_transport.TestSprint01ConfigAndConsolidation.test_arch04_isolated_python39_imports_and_standalone_cli",
-))
-
-# All 44 pooled targets ordered longest-first for optimal work-stealing packing.
-# Excludes all 3 timing-sensitive solo wire-gap tests:
-#   - test_net06_and_net07_nonblocking_refresh_and_readback
-#   - test_ipc01_ipc02_long_path_live_control_smoothness_stalled_client_and_shutdown
-#   - test_e2e01_boot_delayed_daemon_lifecycle_status_ctl_optical_shift_and_stop
-DISCOVER_SUITE_TARGETS: Tuple[str, ...] = (
-    # Longest multi-subprocess & heavy optical tests first
-    "tests.test_sprint03_ownership_ipc.TestSprint03ProcessOwnership.test_own02_and_own04_escalation_pid_reuse_dead_cleanup_and_isolated_deploy",
-    "tests.test_sprint04_terminal_craft.TestSprint04RealPTYAndWizardSuite.test_pty_parallel_tui_resize_fuzz_restore_daemon_and_wizard_4_tracks",
-    "tests.test_sprint05_e2e_docs.TestSprint05StandaloneAndCLISurface.test_e2e02_standalone_zero_dep_effects_and_cli_surface_smoke",
-    "tests.test_sprint02_ports.TestSprint02ZeroDepAndCLI.test_dep02_and_dep04_isolated_imports_cli_defaults_and_variant_validation",
-    "tests.test_sprint01_config_transport.TestSprint01ConfigAndConsolidation.test_arch04_isolated_python39_imports_and_standalone_cli",
-    "tests.test_sprint01_synthesis.TestSprint01SynthesisCraft.test_opt07_all_7_presets_and_variants_30s_continuity_and_bounds",
-    "tests.test_sprint02_ports.TestSprint02AfterglowOptics.test_ag03_per_variant_palettes_smoothness_and_swell_lifecycle",
-    "tests.test_sprint05_e2e_docs.TestSprint05OpticalAndModifierMatrix.test_opt01_all_16_configs_bounds_smoothness_t0_motion_pause_and_modifiers",
-    "tests.test_sprint05_e2e_docs.TestSprint05OpticalAndModifierMatrix.test_opt02_full_9_preset_chain_and_mid_xfade_retarget_continuity",
-    "tests.test_sprint01_synthesis.TestSprint01SynthesisCraft.test_opt03_mid_crossfade_single_chained_zero_tick_refresh_and_wire",
-    "tests.test_sprint02_ports.TestSprint02NightSkyOptics.test_ns02_zero_step_pops_and_zero_muddy_green_across_speeds",
-    "tests.test_sprint01_config_transport.TestSprint01ResilientLoopbackTransport.test_net09_immediate_oserror_and_os_eperm_reconnect_and_safe_teardown",
-    "tests.test_sprint01_config_transport.TestSprint01ResilientLoopbackTransport.test_net04_delayed_boot_auto_attach_wire_packets_and_settle",
-    "tests.test_sprint01_config_transport.TestSprint01ResilientLoopbackTransport.test_net05_truthful_wait_live_and_reconnect_logging",
-    "tests.test_sprint01_config_transport.TestSprint01ResilientLoopbackTransport.test_net08_virtual_purge_auto_join_dhcp_move_and_empty_refresh",
-    "tests.test_sprint01_synthesis.TestSprint01SynthesisCraft.test_opt06_monsoon_glass_bokeh_bridge_full_stop_pair_sweep",
-    "tests.test_sprint03_ownership_ipc.TestSprint03ProcessOwnership.test_own03_wizard_from_live_tui_safe_handoff_all_tracks",
-    "tests.test_sprint02_ports.TestSprint02StudioIntegrationAndLoopbackWire.test_net01_loopback_udp_wire_standalone_subprocesses_and_lowtide_floor",
-    "tests.test_sprint01_config_transport.TestSprint01ResilientLoopbackTransport.test_net02_multi_fixture_discovery_port_tracking_and_cli_status",
-    "tests.test_sprint01_synthesis.TestSprint01SynthesisCraft.test_opt01_pause_freeze_all_presets_mid_xfade_and_zero_dt",
-    "tests.test_sprint02_ports.TestSprint02AfterglowOptics.test_ag02_lowtide_5h_arc_dimming_slowdown_violet_and_c1_boundary",
-    "tests.test_sprint02_ports.TestSprint02AfterglowOptics.test_ag04_pause_freeze_speed_decoupled_damping_and_crossfade",
-    "tests.test_sprint02_ports.TestSprint02NightSkyOptics.test_ns03_pause_freeze_wall_dt_damping_and_crossfade",
-    "tests.test_sprint02_ports.TestSprint02NightSkyOptics.test_ns01_twilight_base_star_contrast_startup_unsynced_and_zone_counts",
-    "tests.test_sprint05_e2e_docs.TestSprint05DocCodeConsistency.test_doc02_links_anchors_presets_cli_parser_and_exact_11_env_vars",
-    "tests.test_sprint03_ownership_ipc.TestSprint03CLIIntegrity.test_cli03_identifier_validation_and_legacy_read_compat",
-    "tests.test_sprint03_ownership_ipc.TestSprint03CLIIntegrity.test_cli04_corrupt_and_partial_json_recovery_and_path_precedence",
-    "tests.test_sprint03_ownership_ipc.TestSprint03CLIIntegrity.test_cli01_and_cli02_add_cue_modifier_preservation_and_boolean_negation",
-    "tests.test_sprint03_ownership_ipc.TestSprint03ProcessOwnership.test_own01_command_classification_and_bidirectional_live_owner_lock",
-    "tests.test_sprint01_synthesis.TestSprint01SynthesisCraft.test_opt04_phase_continuous_vertical_lag_and_crossing_continuity",
-    "tests.test_sprint02_ports.TestSprint02StudioIntegrationAndLoopbackWire.test_int01_int02_int03_int04_full_studio_integration",
-    "tests.test_sprint01_config_transport.TestSprint01ResilientLoopbackTransport.test_net03_nonblocking_offline_start_and_set_live_mode_false",
-    "tests.test_sprint01_synthesis.TestSprint01SynthesisCraft.test_opt05_speed_decoupled_output_damping_all_7_presets",
-    "tests.test_sprint02_ports.TestSprint02ZeroDepAndCLI.test_dep01_zero_lifxlan_or_third_party_imports",
-    "tests.test_sprint01_config_transport.TestSprint01ConfigAndConsolidation.test_cfg02_dynamic_config_propagation_and_label_precedence",
-    "tests.test_sprint01_config_transport.TestSprint01ConfigAndConsolidation.test_arch02_solstice_backward_compat_and_arch03_studio_validation",
-    "tests.test_sprint04_terminal_craft.TestSprint04RealPTYAndWizardSuite.test_safe01_sprint04_zero_third_party_ast",
-    "tests.test_sprint04_terminal_craft.TestSprint04LayoutAndWidth.test_tui02_responsive_bounds_all_sizes_states_32z_and_80x24_legibility",
-    "tests.test_sprint04_terminal_craft.TestSprint04CrashProofOpsAndDaemonAwareness.test_tui04_inproc_pty_exception_and_signal_handler_restoration",
-    "tests.test_sprint03_ownership_ipc.TestSprint03DaemonIPC.test_safe01_daemon_ipc_zero_third_party_ast",
-    "tests.test_sprint01_config_transport.TestSprint01ResilientLoopbackTransport.test_net10_fast_shutdown_under_long_timeouts_no_resource_warnings",
-    "tests.test_sprint03_ownership_ipc.TestSprint03DaemonIPC.test_ipc03_collision_guard_stale_cleanup_and_inode_safe_unlink",
-    "tests.test_sprint04_terminal_craft.TestSprint04CrashProofOpsAndDaemonAwareness.test_ops01_atomic_broken_playlist_corrupt_json_modals_and_commands",
-    "tests.test_sprint02_ports.TestSprint02AfterglowOptics.test_ag01_unsynced_top_bottom_t0_motion_and_zone_counts",
-)
-
 _GLOBAL_RESULTS: Dict[str, Optional[str]] = {}
 _DISCOVER_RAN: bool = False
+
+
+def solo_timing(fn):
+    """Mark a test method as timing/wire-jitter sensitive (always runs solo in Phase 2)."""
+    fn._solo_timing = True
+    return fn
+
+
+def fork_heavy(fn=None, *, priority: int = 100):
+    """Mark a multi-subprocess test for staggered concurrency and earliest scheduling."""
+    def _wrap(func):
+        func._fork_heavy = True
+        func._parallel_priority = int(priority)
+        return func
+    return _wrap(fn) if fn is not None else _wrap
+
+
+def parallel_priority(priority: int = 50):
+    """Hint scheduling order (higher values start earlier for optimal work-stealing packing)."""
+    def _wrap(func):
+        func._parallel_priority = int(priority)
+        return func
+    return _wrap
 
 
 def is_direct_worker() -> bool:
@@ -101,42 +54,29 @@ def is_direct_worker() -> bool:
 
 
 def _qualified_module(mod_name: str) -> str:
-    if mod_name.startswith("tests."):
-        return mod_name
-    return f"tests.{mod_name}"
+    return mod_name if mod_name.startswith("tests.") else f"tests.{mod_name}"
 
 
 def is_full_discover_run() -> bool:
-    """Return True when running unfiltered `python3 -m unittest discover ...`."""
+    """Return True only for unfiltered `python3 -m unittest discover ...` (honors -p and -k)."""
     if is_direct_worker():
         return False
     args = sys.argv[1:]
     if "discover" not in args:
         return False
     for a in args:
-        if a in ("-p", "--pattern") or a.startswith("--pattern="):
-            return False
-    return True
-
-
-def should_pre_run(cls) -> bool:
-    """Return True when running as a suite/class (not a single direct method target)."""
-    if is_direct_worker():
-        return False
-    prefixes = (
-        f"{cls.__module__}.{cls.__name__}.",
-        f"{_qualified_module(cls.__module__)}.{cls.__name__}.",
-    )
-    for arg in sys.argv[1:]:
-        if any(arg.startswith(p) for p in prefixes):
+        if a in ("-p", "--pattern", "-k") or a.startswith("--pattern=") or a.startswith("-k"):
             return False
     return True
 
 
 def should_pre_run_module(module_name: str) -> bool:
-    """Return True when running discover or the full module (not a single class/method target)."""
+    """Return True when running the full module (not a single class/method or -k filter)."""
     if is_direct_worker():
         return False
+    for a in sys.argv[1:]:
+        if a == "-k" or a.startswith("-k"):
+            return False
     prefixes = (f"{module_name}.", f"{_qualified_module(module_name)}.")
     for arg in sys.argv[1:]:
         if any(arg.startswith(p) for p in prefixes):
@@ -144,26 +84,70 @@ def should_pre_run_module(module_name: str) -> bool:
     return True
 
 
+def _iter_test_cases(suite) -> Iterable[unittest.TestCase]:
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            for sub in _iter_test_cases(item):
+                yield sub
+        elif isinstance(item, unittest.TestCase):
+            yield item
+
+
+def discover_parallel_targets(module_name: Optional[str] = None) -> Tuple[List[str], Set[str]]:
+    """Dynamically discover all pooled test targets and fork-heavy tags via unittest loader."""
+    loader = unittest.TestLoader()
+    if module_name is None:
+        suite = loader.discover(os.path.join(ROOT_DIR, "tests"), top_level_dir=ROOT_DIR)
+    else:
+        suite = loader.loadTestsFromName(_qualified_module(module_name))
+
+    scored: List[Tuple[int, str]] = []
+    fork_set: Set[str] = set()
+    seen: Set[str] = set()
+
+    for case in _iter_test_cases(suite):
+        method_name = getattr(case, "_testMethodName", "")
+        fn = getattr(case.__class__, method_name, None)
+        if fn is None:
+            continue
+        if getattr(fn, "_solo_timing", False):
+            continue
+        code = getattr(fn, "__code__", None)
+        if code is None or "consume_pre_run" not in code.co_names:
+            continue
+        dotted = f"{_qualified_module(case.__class__.__module__)}.{case.__class__.__name__}.{method_name}"
+        if dotted in seen:
+            continue
+        seen.add(dotted)
+        is_fh = bool(getattr(fn, "_fork_heavy", False))
+        prio = int(getattr(fn, "_parallel_priority", 100 if is_fh else 10))
+        if is_fh:
+            fork_set.add(dotted)
+        scored.append((prio, dotted))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [t for _, t in scored], fork_set
+
+
 def run_targets_parallel(
     targets: Iterable[str],
     max_workers: int = 5,
     timeout: float = 55.0,
+    fork_heavy_targets: Optional[Set[str]] = None,
 ) -> Dict[str, Optional[str]]:
-    """Run full dotted unittest targets using dynamic work-stealing across persistent child workers.
-
-    Returns dict mapping target -> None on pass, or error output string on failure.
-    """
+    """Run dotted unittest targets using dynamic work-stealing across persistent child workers."""
     target_list = list(targets)
     if not target_list:
         return {}
+    fh_set = set(fork_heavy_targets or ())
 
     env = os.environ.copy()
     env[DIRECT_ENV_VAR] = "1"
     env.setdefault("LIFX_LOOPBACK_ONLY", "1")
 
     num_workers = max(1, min(int(max_workers), len(target_list)))
-    fork_pending = [t for t in target_list if t in _FORK_HEAVY_TARGETS]
-    light_pending = [t for t in target_list if t not in _FORK_HEAVY_TARGETS]
+    fork_pending = [t for t in target_list if t in fh_set]
+    light_pending = [t for t in target_list if t not in fh_set]
     active_fork = [0]
     t_pool_start = time.monotonic()
 
@@ -173,10 +157,10 @@ def run_targets_parallel(
 
     def _pop_next() -> Optional[str]:
         with lock:
-            now = time.monotonic()
-            # At t=0..0.6s allow at most 1 fork-heavy multi-subprocess test;
-            # steady-state allow at most 2 concurrently to avoid fork storms on 4-core hosts.
-            fork_cap = 1 if (now - t_pool_start) < 0.6 else 2
+            elapsed = time.monotonic() - t_pool_start
+            # Stagger fork-heavy multi-subprocess tests (1 at t<0.6s, max 2 steady-state)
+            # to prevent cold-start fork saturation on 4-core hosts.
+            fork_cap = 1 if elapsed < 0.6 else 2
             if fork_pending and active_fork[0] < fork_cap:
                 active_fork[0] += 1
                 return fork_pending.pop(0)
@@ -188,7 +172,7 @@ def run_targets_parallel(
             return None
 
     def _finish_flag(target: str) -> None:
-        if target in _FORK_HEAVY_TARGETS:
+        if target in fh_set:
             with lock:
                 active_fork[0] = max(0, active_fork[0] - 1)
 
@@ -270,6 +254,7 @@ def run_targets_parallel(
     threads = [threading.Thread(target=_worker_thread, daemon=True) for _ in range(num_workers)]
     for th in threads:
         th.start()
+    # Strict Phase 1 barrier: every parallel child worker exits before Phase 2 solo tests run
     for th in threads:
         th.join(timeout=timeout + 5.0)
 
@@ -279,24 +264,37 @@ def run_targets_parallel(
     return results
 
 
-def pre_run_module(module_name: str, module_targets: Iterable[str], max_workers: int = 4) -> None:
-    """Populate `_GLOBAL_RESULTS` via the full-discover dynamic pool once, or this module's pool."""
+def pre_run_module(
+    module_name: str,
+    module_targets: Optional[Iterable[str]] = None,
+    max_workers: int = 4,
+) -> None:
+    """Run Phase 1 dynamic parallel pool once on full discover, or for a single module."""
     global _DISCOVER_RAN
     if is_direct_worker():
         return
     if is_full_discover_run():
         if not _DISCOVER_RAN:
             _DISCOVER_RAN = True
-            _GLOBAL_RESULTS.update(run_targets_parallel(DISCOVER_SUITE_TARGETS, max_workers=5))
+            targets, fh_set = discover_parallel_targets(module_name=None)
+            _GLOBAL_RESULTS.update(
+                run_targets_parallel(targets, max_workers=6, fork_heavy_targets=fh_set)
+            )
         return
     if should_pre_run_module(module_name):
-        pending = [t for t in module_targets if t not in _GLOBAL_RESULTS]
+        if module_targets is None:
+            targets, fh_set = discover_parallel_targets(module_name=module_name)
+        else:
+            targets, fh_set = list(module_targets), set()
+        pending = [t for t in targets if t not in _GLOBAL_RESULTS]
         if pending:
-            _GLOBAL_RESULTS.update(run_targets_parallel(pending, max_workers=max_workers))
+            _GLOBAL_RESULTS.update(
+                run_targets_parallel(pending, max_workers=max_workers, fork_heavy_targets=fh_set)
+            )
 
 
 def consume_pre_run(case: unittest.TestCase) -> bool:
-    """If `case` was pre-run in the parallel pool, assert its outcome and return True."""
+    """If `case` was pre-run in Phase 1, assert its outcome and return True."""
     if is_direct_worker() or not _GLOBAL_RESULTS:
         return False
     key = f"{_qualified_module(case.__class__.__module__)}.{case.__class__.__name__}.{case._testMethodName}"

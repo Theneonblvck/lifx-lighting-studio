@@ -28,7 +28,6 @@ from lib.lan_engine import (
     ZoneDamper,
     clamp,
     det_hash,
-    interp_hsbk,
     sample_palette,
     smootherstep,
     standard_cli,

@@ -33,7 +33,7 @@ if ROOT_DIR not in sys.path:
 
 from cli import deploy, studio_cli
 from lib import daemon_ipc, fx_registry, lan_engine
-from tests._parallel import consume_pre_run, pre_run_module
+from tests._parallel import consume_pre_run, fork_heavy, parallel_priority, pre_run_module, solo_timing
 from tests.mock_lifx import MockLifxFixture, assert_valid_lifx_header
 
 PYTHON = "/usr/bin/python3"
@@ -52,18 +52,8 @@ ALLOWED_STDLIB_AND_LOCAL = {
     "night_sky", "pendulum_loom", "solstice", "stained_prism", "zen_tide",
 }
 
-_MOD_PREFIX = "tests.test_sprint05_e2e_docs."
-# S5-E2E-01 is intentionally excluded so its live max_gap < 0.25s check always runs solo.
-_MODULE_PARALLEL_TARGETS = (
-    "TestSprint05StandaloneAndCLISurface.test_e2e02_standalone_zero_dep_effects_and_cli_surface_smoke",
-    "TestSprint05OpticalAndModifierMatrix.test_opt01_all_16_configs_bounds_smoothness_t0_motion_pause_and_modifiers",
-    "TestSprint05OpticalAndModifierMatrix.test_opt02_full_9_preset_chain_and_mid_xfade_retarget_continuity",
-    "TestSprint05DocCodeConsistency.test_doc02_links_anchors_presets_cli_parser_and_exact_11_env_vars",
-)
-
-
 def setUpModule():
-    pre_run_module(__name__, [_MOD_PREFIX + s for s in _MODULE_PARALLEL_TARGETS], max_workers=4)
+    pre_run_module(__name__, max_workers=4)
 
 
 def _loopback_cfg(targets=None, **kwargs) -> lan_engine.TransportConfig:
@@ -233,6 +223,7 @@ def _strip_fenced_code(md_text: str) -> str:
 class TestSprint05OpticalAndModifierMatrix(unittest.TestCase):
     """Group A: All 16 built-in preset/variant configs, modifiers, and 9-preset crossfade chain."""
 
+    @parallel_priority(80)
     def test_opt01_all_16_configs_bounds_smoothness_t0_motion_pause_and_modifiers(self):
         if consume_pre_run(self):
             return
@@ -395,6 +386,7 @@ class TestSprint05OpticalAndModifierMatrix(unittest.TestCase):
                 f"{asym_preset} flip_vertical=False did not restore unflipped Top orientation",
             )
 
+    @parallel_priority(80)
     def test_opt02_full_9_preset_chain_and_mid_xfade_retarget_continuity(self):
         if consume_pre_run(self):
             return
@@ -483,6 +475,7 @@ class TestSprint05OpticalAndModifierMatrix(unittest.TestCase):
 class TestSprint05StandaloneAndCLISurface(unittest.TestCase):
     """Group B2: Standalone zero-dep effect CLIs (-I) & ./lifx-studio subcommand smoke."""
 
+    @fork_heavy(priority=105)
     def test_e2e02_standalone_zero_dep_effects_and_cli_surface_smoke(self):
         if consume_pre_run(self):
             return
@@ -763,6 +756,7 @@ class TestSprint05DocCodeConsistency(unittest.TestCase):
 class TestSprint05EndToEndLoopbackDaemon(unittest.TestCase):
     """Group B1 (SOLO): Full boot-delayed loopback daemon lifecycle via `./lifx-studio`."""
 
+    @solo_timing
     def test_e2e01_boot_delayed_daemon_lifecycle_status_ctl_optical_shift_and_stop(self):
         # Reserve 2 ephemeral loopback ports so fixtures start offline ([WAIT])
         ports = []

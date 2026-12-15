@@ -33,7 +33,7 @@ if ROOT_DIR not in sys.path:
 from cli import deploy, studio_cli, tui, wizard
 from lib import daemon_ipc, fx_registry, lan_engine
 from tests.mock_lifx import MockLifxFixture
-from tests._parallel import consume_pre_run, pre_run_module
+from tests._parallel import consume_pre_run, fork_heavy, pre_run_module, solo_timing
 
 PYTHON = "/usr/bin/python3"
 
@@ -171,18 +171,8 @@ def _copy_seed_configs(cfg_dir: str):
         shutil.copy2(os.path.join(ROOT_DIR, "config", fn), os.path.join(cfg_dir, fn))
 
 
-_MOD_PREFIX = "tests.test_sprint03_ownership_ipc."
-_MODULE_PARALLEL_TARGETS = (
-    "TestSprint03ProcessOwnership.test_own02_and_own04_escalation_pid_reuse_dead_cleanup_and_isolated_deploy",
-    "TestSprint03ProcessOwnership.test_own03_wizard_from_live_tui_safe_handoff_all_tracks",
-    "TestSprint03CLIIntegrity.test_cli01_and_cli02_add_cue_modifier_preservation_and_boolean_negation",
-    "TestSprint03ProcessOwnership.test_own01_command_classification_and_bidirectional_live_owner_lock",
-    "TestSprint03CLIIntegrity.test_cli04_corrupt_and_partial_json_recovery_and_path_precedence",
-    "TestSprint03CLIIntegrity.test_cli03_identifier_validation_and_legacy_read_compat",
-    "TestSprint03DaemonIPC.test_ipc03_collision_guard_stale_cleanup_and_inode_safe_unlink",
-)
 def setUpModule():
-    pre_run_module(__name__, [_MOD_PREFIX + s for s in _MODULE_PARALLEL_TARGETS], max_workers=4)
+    pre_run_module(__name__, max_workers=4)
 
 
 class TestSprint03ProcessOwnership(unittest.TestCase):
@@ -291,6 +281,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                     if stream:
                         stream.close()
 
+    @fork_heavy(priority=120)
     def test_own02_and_own04_escalation_pid_reuse_dead_cleanup_and_isolated_deploy(self):
         if consume_pre_run(self):
             return
@@ -317,7 +308,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                     )
                     try:
                         self.assertEqual(proc.stdout.readline().strip(), "READY")
-                        found = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=td)
+                        found = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=td, isolated=True)
                         self.assertIn(proc.pid, [f["pid"] for f in found])
                         actions = deploy.stop_conflicting_streamers(
                             exclude_pid=os.getpid(),
@@ -325,6 +316,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                             runtime_dir=td,
                             grace_timeout=0.35,
                             kill_timeout=0.6,
+                            isolated=True,
                         )
                         rc = proc.wait(timeout=2.0)
                         self.assertEqual(rc, -signal.SIGKILL)
@@ -355,7 +347,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                         self.assertFalse(st_before["alive"], "Reused /bin/sleep PID must not report alive=True")
                         self.assertIsNone(deploy.verify_streamer_pid(sleeper.pid, runtime_dir=td))
 
-                        deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), runtime_dir=td)
+                        deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), runtime_dir=td, isolated=True)
                         # Unrelated /bin/sleep MUST still be alive!
                         self.assertIsNone(sleeper.poll(), "stop_conflicting_streamers killed unrelated /bin/sleep!")
                         os.kill(sleeper.pid, 0)
@@ -378,7 +370,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                         deploy.get_state_file(td),
                         {"pid": dead_pid, "running": True, "alive": True, "mode": "preset", "target": "night_sky"},
                     )
-                    deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), runtime_dir=td)
+                    deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), runtime_dir=td, isolated=True)
                     self.assertFalse(os.path.exists(deploy.get_pid_file(td)))
                     st_dead = deploy.read_daemon_state(runtime_dir=td)
                     self.assertFalse(st_dead["running"])
@@ -485,9 +477,13 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                             time.sleep(0.05)
                         self.assertIsNotNone(telem, "Direct _daemon IPC did not come online")
                         self.assertEqual(telem["pid"], dproc.pid)
-                        self.assertFalse(os.path.exists(deploy.get_pid_file(rdir)))
+                        # Direct _daemon now self-owns studio.pid & studio.state.json (LaunchAgent parity)
+                        self.assertTrue(os.path.exists(deploy.get_pid_file(rdir)))
+                        st_self = deploy.read_daemon_state(runtime_dir=rdir)
+                        self.assertTrue(st_self["alive"])
+                        self.assertEqual(st_self["pid"], dproc.pid)
 
-                        found = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir)
+                        found = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir, isolated=True)
                         match = [s for s in found if s["pid"] == dproc.pid]
                         self.assertEqual(len(match), 1, f"Direct _daemon missing from scan: {found}")
                         self.assertEqual(match[0]["kind"], "studio-daemon")
@@ -513,7 +509,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                         self.assertEqual(rc_stop, 0, msg=err_stop)
                         self.assertIn(str(dproc.pid), out_stop)
                         dproc.wait(timeout=3.0)
-                        self.assertEqual(deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir), [])
+                        self.assertEqual(deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir, isolated=True), [])
                     finally:
                         if dproc.poll() is None:
                             dproc.kill()
@@ -552,7 +548,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                     try:
                         t_mark = time.monotonic()
                         self.assertTrue(top_fx.wait_for(lambda f: len(f.frames_510(since_ts=t_mark)) >= 2, timeout=6.5))
-                        found_p = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir)
+                        found_p = deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir, isolated=True)
                         match_p = [s for s in found_p if s["pid"] == pproc.pid]
                         self.assertEqual(len(match_p), 1, f"Direct play missing from scan: {found_p}")
                         self.assertEqual(match_p[0]["kind"], "fx-script")
@@ -561,7 +557,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                         self.assertEqual(rc_sp, 0, msg=err_sp)
                         self.assertIn(str(pproc.pid), out_sp)
                         pproc.wait(timeout=3.0)
-                        self.assertEqual(deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir), [])
+                        self.assertEqual(deploy.scan_running_streamers(exclude_pid=os.getpid(), runtime_dir=rdir, isolated=True), [])
                     finally:
                         if pproc.poll() is None:
                             pproc.kill()
@@ -609,7 +605,7 @@ class TestSprint03ProcessOwnership(unittest.TestCase):
                 call_order = []
                 pkt_count_at_deploy = {}
 
-                def _fake_run_wizard(track=None, on_apply=None, skip_lan_probe=False, before_deploy=None):
+                def _fake_run_wizard(track=None, on_apply=None, skip_lan_probe=False, before_deploy=None, runtime_dir=None):
                     self.assertIsNotNone(before_deploy)
                     before_deploy()
                     call_order.append(("before_deploy", eng.live, eng.connection_state, tui_ctrl._live_lock.live))
@@ -995,6 +991,7 @@ class TestSprint03DaemonIPC(unittest.TestCase):
             finally:
                 srv1.stop()
 
+    @solo_timing
     def test_ipc01_ipc02_long_path_live_control_smoothness_stalled_client_and_shutdown(self):
         with tempfile.TemporaryDirectory() as td, \
              MockLifxFixture("d073d5780708", label="LightLines #1 (T)", zones_count=24) as top_fx, \

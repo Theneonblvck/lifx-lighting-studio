@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-LIFX Lighting Studio — Interactive CLI for Deploying, Modifying & Orchestrating FX.
+LIFX Lighting Studio — Interactive CLI for Deploying, Modifying & Orchestrating FX (L5).
 
-Zero-dependency Python 3 stdlib CLI offering:
-  - Interactive 24-bit TrueColor live TUI dashboard (default when run with no subcommand)
-  - Scriptable subcommands for listing, live status, foreground streaming,
-    custom preset CRUD, multi-cue playlist orchestration, detached daemon deployment,
-    and macOS LaunchAgent installation/management.
+Zero-dependency Python 3 stdlib CLI offering a single unified parser built on
+static BUILTIN_PRESET_NAMES (sub-20 ms startup for `ctl` and `deploy stop`),
+strict single-owner UDP 56700 mutex enforcement, self-owned daemon runtime state,
+and local handler imports.
 """
 
 import argparse
@@ -14,69 +13,42 @@ import json
 import math
 import os
 import signal
-import socket
-import struct
 import sys
 import threading
-import time
 from typing import Optional
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from cli import deploy
 from lib.daemon_ipc import (
     DaemonIPCError,
     DaemonIPCServer,
     query_daemon_telemetry,
     send_daemon_command,
 )
+from lib.fx_store import (
+    ConfigLoadError,
+    delete_custom_preset,
+    delete_playlist,
+    load_custom_presets,
+    load_playlists,
+    lookup_key,
+    resolve_preset,
+    save_custom_preset,
+    save_playlist,
+    validate_identifier,
+)
+from lib.lan_color import BUILTIN_PRESET_META, BUILTIN_PRESET_NAMES, ModifierSpec
+from lib.runtime_io import LiveOwnershipError, reject_non_finite_json
 
-_ENGINE_LOADED = False
 
+def _probe_fixture_zones_live(fixtures: list, transport=None) -> dict:
+    """Read live fixture zones via unified bounds-checked readback_fixture_zones()."""
+    from lib.lan_protocol import readback_fixture_zones
 
-def _ensure_engine_imports():
-    """Lazily import fx_registry & lan_engine so fast `ctl`/`deploy stop` commands skip loading all 9 effects."""
-    global _ENGINE_LOADED
-    if _ENGINE_LOADED:
-        return
-    global BUILTIN_PRESETS, ConfigLoadError, ModifierSpec, OrchestratorEngine
-    global delete_custom_preset, delete_playlist, load_custom_presets, load_playlists
-    global resolve_preset, save_custom_preset, save_playlist
-    global LoopbackPolicyError, TransportConfig, discover_multizone_fixtures
-    global encode_lifx_header, resolve_transport, safe_sendto
-    from lib.fx_registry import (
-        BUILTIN_PRESETS,
-        ConfigLoadError,
-        ModifierSpec,
-        OrchestratorEngine,
-        delete_custom_preset,
-        delete_playlist,
-        load_custom_presets,
-        load_playlists,
-        resolve_preset,
-        save_custom_preset,
-        save_playlist,
-    )
-    from lib.lan_engine import (
-        LoopbackPolicyError,
-        TransportConfig,
-        discover_multizone_fixtures,
-        encode_lifx_header,
-        resolve_transport,
-        safe_sendto,
-    )
-    _ENGINE_LOADED = True
-
-RESET = "\x1b[0m"
-BOLD = "\x1b[1m"
-DIM = "\x1b[2m"
-FG_AMBER = "\x1b[38;2;245;176;86m"
-FG_CYAN = "\x1b[38;2;98;214;236m"
-FG_GREEN = "\x1b[38;2;114;232;152m"
-FG_MUTED = "\x1b[38;2;130;138;154m"
-FG_WHITE = "\x1b[38;2;238;241;246m"
+    rb = readback_fixture_zones(None, fixtures, transport=transport, timeout=0.6)
+    return {ser: info["zones"] for ser, info in rb.items()}
 
 
 def _finite_float(raw: str) -> float:
@@ -87,10 +59,6 @@ def _finite_float(raw: str) -> float:
     if not math.isfinite(val):
         raise argparse.ArgumentTypeError(f"must be a finite number (got {raw!r})")
     return val
-
-
-def _reject_non_finite_json(token: str):
-    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
 
 
 def _add_modifier_args(parser: argparse.ArgumentParser, use_none_defaults: bool = False, include_variant: bool = True):
@@ -116,8 +84,7 @@ def _add_modifier_args(parser: argparse.ArgumentParser, use_none_defaults: bool 
     )
 
 
-def _mods_from_args(args, base_mods=None):
-    _ensure_engine_imports()
+def _mods_from_args(args, base_mods: Optional[ModifierSpec] = None) -> ModifierSpec:
     d = base_mods.to_dict() if base_mods else ModifierSpec().to_dict()
     for field_name in ("brightness", "speed", "hue_shift", "sat_scale", "kelvin_offset", "flip_vertical", "mirror_horizontal"):
         val = getattr(args, field_name, None)
@@ -126,55 +93,16 @@ def _mods_from_args(args, base_mods=None):
     return ModifierSpec.from_dict(d)
 
 
-def _probe_fixture_zones_live(fixtures: list, transport=None) -> dict:
-    """Read live 24-zone HSBK snapshot directly from fixtures via GetExtendedColorZones (511)."""
-    _ensure_engine_imports()
-    if not fixtures:
-        return {}
-    cfg = resolve_transport(transport)
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(0.6)
-    out = {}
-    try:
-        if cfg.loopback_only:
-            sock.bind(("127.0.0.1", 0))
-        for idx, f in enumerate(fixtures):
-            addr = (f["ip"], int(f.get("port", cfg.port)))
-            try:
-                safe_sendto(sock, encode_lifx_header(36, f["serial"], 90 + idx, 511, res_req=True), addr, cfg)
-            except LoopbackPolicyError:
-                raise
-            except OSError:
-                pass
-        deadline = time.monotonic() + 0.9
-        while time.monotonic() < deadline and len(out) < len(fixtures):
-            try:
-                data, _ = sock.recvfrom(2048)
-            except socket.timeout:
-                break
-            if len(data) >= 49:
-                _, _, _, tb, _, _, _, _, pt, _ = struct.unpack("<HHI8s6sBBQHH", data[:36])
-                ser = tb[:6].hex()
-                if pt == 512 and ser not in out:
-                    cnt = struct.unpack("<H", data[36:38])[0]
-                    zs = []
-                    for i in range(min(cnt, 24)):
-                        h, s, b, k = struct.unpack("<HHHH", data[41 + i * 8 : 49 + i * 8])
-                        zs.append(((h / 65535.0) * 360.0, s / 65535.0, b / 65535.0, float(k)))
-                    out[ser] = zs
-    finally:
-        sock.close()
-    return out
-
-
 # ---------------------------------------------------------------------------
 # Subcommand Handlers
 # ---------------------------------------------------------------------------
 
 
 def cmd_list(_args):
+    from cli.term import BOLD, DIM, FG_AMBER, FG_CYAN, FG_GREEN, FG_MUTED, FG_WHITE, RESET
+
     print(f"{BOLD}{FG_AMBER}Built-in FX Presets{RESET}")
-    for key, meta in BUILTIN_PRESETS.items():
+    for key, meta in BUILTIN_PRESET_META.items():
         vars_s = f" {FG_CYAN}[variants: {', '.join(meta['variants'])}]{RESET}" if meta["variants"] else ""
         print(f"  {BOLD}{FG_WHITE}{key:<18}{RESET} {FG_MUTED}{meta['category']:<16}{RESET} {meta['description']}{vars_s}")
 
@@ -204,7 +132,18 @@ def cmd_list(_args):
 
 
 def cmd_status(args):
-    from cli.tui import render_tube_bar
+    from cli import deploy
+    from cli.term import (
+        BOLD,
+        DIM,
+        FG_AMBER,
+        FG_GREEN,
+        FG_MUTED,
+        RESET,
+        format_daemon_telemetry_lines,
+        render_tube_bar,
+    )
+    from lib.lan_protocol import discover_multizone_fixtures, resolve_transport
 
     print(f"{BOLD}{FG_AMBER}LIFX Lighting Studio — Live Status{RESET}\n")
 
@@ -235,28 +174,9 @@ def cmd_status(args):
     telem = query_daemon_telemetry()
     dstate = deploy.read_daemon_state()
     if telem:
-        cstate = str(telem.get("connection_state") or "waiting").upper()
-        paused_s = f" {FG_AMBER}[PAUSED]{RESET}" if telem.get("paused") else ""
-        var_s = f" [{telem['variant']}]" if telem.get("variant") else ""
-        mods = telem.get("modifiers") or {}
-        print(
-            f"\n{BOLD}Detached Daemon (Live IPC):{RESET} {FG_GREEN}{cstate}{RESET}{paused_s} "
-            f"(PID {telem.get('pid')}, up {telem.get('uptime_sec', 0.0):.1f}s, "
-            f"{telem.get('fixtures_count', 0)} fixtures, {telem.get('packets_sent', 0)} pkts)"
-        )
-        print(
-            f"  Active : {BOLD}{FG_WHITE}{telem.get('preset')}{RESET}{FG_CYAN}{var_s}{RESET}  "
-            f"{DIM}bri={mods.get('brightness', 1.0)} spd={mods.get('speed', 1.0)} "
-            f"hue={mods.get('hue_shift', 0):+.0f}° sat={mods.get('sat_scale', 1.0)} "
-            f"K={mods.get('kelvin_offset', 0):+.0f} flip={mods.get('flip_vertical', False)} "
-            f"mirror={mods.get('mirror_horizontal', False)}{RESET}"
-        )
-        if telem.get("playlist"):
-            print(
-                f"  Cue    : {FG_CYAN}{telem['playlist']}{RESET} "
-                f"{telem.get('cue_index', 0) + 1}/{telem.get('cue_total', 0)} "
-                f"({telem.get('cue_remaining_sec', 0.0):.1f}s remaining)"
-            )
+        print()
+        for ln in format_daemon_telemetry_lines(telem, include_modifiers=True):
+            print(ln)
     elif dstate:
         alive_s = f"{FG_GREEN}RUNNING{RESET}" if dstate["alive"] else f"{FG_MUTED}stopped{RESET}"
         pid_txt = f"PID {dstate.get('pid')}, " if dstate.get("pid") else ""
@@ -284,7 +204,7 @@ def _run_foreground_engine(
         for i in range(steps):
             frames = engine.step_frame(dt)
             if i in (0, steps // 2, steps - 1):
-                snap = engine.get_snapshot()
+                snap = engine.get_snapshot(include_frames=False)
                 parts = []
                 for f in snap["fixtures"]:
                     zs = frames.get(f["serial"], [])
@@ -311,10 +231,16 @@ def _run_foreground_engine(
 
     engine.start()
     last_state = None
+    last_reconn = 0
 
     def _emit_state(snap: dict):
-        nonlocal last_state
+        nonlocal last_state, last_reconn
         st = snap.get("connection_state") or ("live" if snap.get("live_connected") else "waiting")
+        rc = int(snap.get("reconnect_count", 0))
+        if rc > last_reconn and last_state == "live" and st == "live":
+            print(f"[RECONNECT] {label}: reconnected to LAN fixtures", flush=True)
+            last_state = "reconnecting"
+        last_reconn = rc
         if st == last_state:
             return
         if st == "live":
@@ -331,10 +257,11 @@ def _run_foreground_engine(
             print(f"[PREVIEW] {label}: {snap.get('status_msg', 'virtual preview mode')}", flush=True)
         last_state = st
 
-    _emit_state(engine.get_snapshot())
+    _emit_state(engine.get_snapshot(include_frames=False))
     try:
         while not local_stop.is_set():
-            _emit_state(engine.get_snapshot())
+            engine.check_health()
+            _emit_state(engine.get_snapshot(include_frames=False))
             local_stop.wait(0.08)
     finally:
         engine.stop()
@@ -344,47 +271,69 @@ def _run_foreground_engine(
         print(f"Stopped {label}.", flush=True)
 
 
-def cmd_play(args):
-    _base, res_var, saved_mods, _meta = resolve_preset(args.preset, variant_override=args.variant)
-    mods = _mods_from_args(args, base_mods=saved_mods)
-    if args.takeover and not args.dry_run:
+def _preflight_live_ownership(kind: str, takeover: bool):
+    """Stop conflicting streamers if takeover=True, else reject conflicts & acquire UDP mutex."""
+    from cli import deploy
+
+    if takeover:
         stopped = deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True)
         if stopped:
             print("Takeover cleared:", ", ".join(stopped), flush=True)
-    engine = OrchestratorEngine(fps=args.fps, target=args.device, live=not args.dry_run)
-    engine.load_preset(args.preset, variant=res_var, modifiers=mods, transition_sec=0.0)
+    else:
+        existing = deploy.scan_running_streamers(exclude_pid=os.getpid())
+        if existing:
+            pids = ", ".join(f"{p['pid']} ({p['kind']})" for p in existing[:3])
+            raise LiveOwnershipError(
+                f"Live UDP 56700 is already owned by PID {pids}. "
+                "Pass --takeover or run 'lifx-studio deploy stop' first."
+            )
+    owner_lock = deploy.LiveOwnerLock(kind=kind)
+    owner_lock.set_live(True)
+    return owner_lock
+
+
+def cmd_play(args):
+    from lib.fx_registry import OrchestratorEngine
+
+    _base, res_var, saved_mods, meta = resolve_preset(args.preset, variant_override=args.variant)
+    mods = _mods_from_args(args, base_mods=saved_mods)
     owner_lock = None
     if not args.dry_run:
-        owner_lock = deploy.LiveOwnerLock(kind="fx-script")
-        owner_lock.set_live(True)
+        owner_lock = _preflight_live_ownership(kind="fx-script", takeover=bool(args.takeover))
     try:
-        _run_foreground_engine(engine, f"preset:{args.preset}", dry_run=args.dry_run, dry_seconds=args.dry_seconds)
+        engine = OrchestratorEngine(fps=args.fps, target=args.device, live=not args.dry_run)
+        engine.load_preset(meta["name"], variant=res_var, modifiers=mods, transition_sec=0.0)
+        _run_foreground_engine(engine, f"preset:{meta['name']}", dry_run=args.dry_run, dry_seconds=args.dry_seconds)
     finally:
         if owner_lock is not None:
             owner_lock.release()
 
 
 def cmd_orchestrate(args):
-    if args.takeover and not args.dry_run:
-        stopped = deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True)
-        if stopped:
-            print("Takeover cleared:", ", ".join(stopped), flush=True)
-    engine = OrchestratorEngine(fps=args.fps, target=args.device, live=not args.dry_run)
-    engine.start_playlist(args.playlist, loop_override=not args.once)
+    from lib.fx_registry import OrchestratorEngine
+
+    playlists = load_playlists()
+    matched = lookup_key(args.playlist, playlists)
+    if matched is None:
+        raise ValueError(f"Unknown playlist '{args.playlist}'")
     owner_lock = None
     if not args.dry_run:
-        owner_lock = deploy.LiveOwnerLock(kind="fx-script")
-        owner_lock.set_live(True)
+        owner_lock = _preflight_live_ownership(kind="fx-script", takeover=bool(args.takeover))
     try:
-        _run_foreground_engine(engine, f"playlist:{args.playlist}", dry_run=args.dry_run, dry_seconds=args.dry_seconds)
+        engine = OrchestratorEngine(fps=args.fps, target=args.device, live=not args.dry_run)
+        engine.start_playlist(matched, loop_override=not args.once)
+        _run_foreground_engine(engine, f"playlist:{matched}", dry_run=args.dry_run, dry_seconds=args.dry_seconds)
     finally:
         if owner_lock is not None:
             owner_lock.release()
 
 
 def cmd_daemon_internal(args):
+    from cli import deploy
+    from lib.fx_registry import OrchestratorEngine
+
     mods = (
-        ModifierSpec.from_dict(json.loads(args.modifiers_json, parse_constant=_reject_non_finite_json))
+        ModifierSpec.from_dict(json.loads(args.modifiers_json, parse_constant=reject_non_finite_json))
         if args.modifiers_json
         else None
     )
@@ -393,32 +342,49 @@ def cmd_daemon_internal(args):
         engine.start_playlist(args.target, loop_override=not args.once)
     else:
         engine.load_preset(args.target, variant=args.variant, modifiers=mods, transition_sec=0.0)
+
     owner_lock = deploy.LiveOwnerLock(kind="studio-daemon")
     owner_lock.set_live(True)
+    rdir = deploy.get_runtime_dir()
+    sock_path = deploy.resolve_ipc_socket_path(rdir)
     ipc_server = DaemonIPCServer(
         engine=engine,
-        sock_path=deploy.resolve_ipc_socket_path(),
+        sock_path=sock_path,
         mode=args.mode,
         target=args.target,
-        runtime_dir=deploy.get_runtime_dir(),
+        runtime_dir=rdir,
     )
     try:
         ipc_server.start()
+        # Self-owned PID & runtime state right after IPC binds (LaunchAgent & KeepAlive parity)
+        deploy.write_daemon_runtime_state(
+            mode=args.mode,
+            target_name=args.target,
+            variant=args.variant,
+            modifiers=mods.to_dict() if mods else {},
+            fps=args.fps,
+            device=args.device,
+            loop=not args.once,
+            runtime_dir=rdir,
+            sock_path=ipc_server.sock_path,
+            pid=os.getpid(),
+        )
         _run_foreground_engine(engine, f"daemon({args.mode}:{args.target})", dry_run=False, dry_seconds=0.0)
     finally:
         ipc_server.stop()
         owner_lock.release()
-        deploy.mark_daemon_stopped(only_if_pid=os.getpid())
+        deploy.mark_daemon_stopped(runtime_dir=rdir, only_if_pid=os.getpid())
 
 
 def cmd_preset(args):
     if args.action == "save":
+        clean_name = validate_identifier(args.name, kind="preset")
         mods = _mods_from_args(args)
-        entry = save_custom_preset(args.name, args.base, args.variant, mods, description=args.description)
-        print(f"Saved custom preset '{args.name}': {json.dumps(entry, indent=2)}")
+        entry = save_custom_preset(clean_name, args.base, args.variant, mods, description=args.description)
+        print(f"Saved custom preset '{clean_name}': {json.dumps(entry, indent=2)}")
     elif args.action == "show":
         base, variant, mods, meta = resolve_preset(args.name)
-        print(json.dumps({"name": args.name, "base": base, "variant": variant, "meta": meta, "modifiers": mods.to_dict()}, indent=2))
+        print(json.dumps({"name": meta["name"], "base": base, "variant": variant, "meta": meta, "modifiers": mods.to_dict()}, indent=2))
     elif args.action == "delete":
         ok = delete_custom_preset(args.name)
         print(f"Deleted custom preset '{args.name}'." if ok else f"Custom preset '{args.name}' not found.")
@@ -427,19 +393,20 @@ def cmd_preset(args):
 def cmd_playlist(args):
     if args.action == "show":
         pls = load_playlists()
-        if args.name not in pls:
+        matched = lookup_key(args.name, pls)
+        if matched is None:
             sys.exit(f"Playlist '{args.name}' not found.")
-        print(json.dumps(pls[args.name], indent=2))
+        print(json.dumps(pls[matched], indent=2))
     elif args.action == "delete":
         ok = delete_playlist(args.name)
         print(f"Deleted playlist '{args.name}'." if ok else f"Playlist '{args.name}' not found.")
     elif args.action == "create":
+        clean_name = validate_identifier(args.name, kind="playlist")
         cues = []
         for spec in args.cues:
-            # Format: preset[:variant][@duration[:transition]]
             p_part, *t_part = spec.split("@")
             pname, *v_part = p_part.split(":")
-            resolve_preset(pname, variant_override=v_part[0] if v_part else None)
+            _b, _v, _m, meta = resolve_preset(pname, variant_override=v_part[0] if v_part else None)
             dur, xf = 60.0, 6.0
             if t_part:
                 bits = t_part[0].split(":")
@@ -450,35 +417,35 @@ def cmd_playlist(args):
                     xf = float(bits[1])
                     if not math.isfinite(xf) or xf < 0.0:
                         raise ValueError(f"Cue transition must be a finite number >= 0 (got {bits[1]!r})")
-            cue = {"preset": pname, "duration_sec": dur, "transition_sec": xf}
+            cue = {"preset": meta["name"], "duration_sec": dur, "transition_sec": xf}
             if v_part:
                 cue["variant"] = v_part[0]
             cues.append(cue)
-        entry = save_playlist(args.name, args.description, cues, loop=not args.once)
-        print(f"Saved playlist '{args.name}' ({len(cues)} cues): {json.dumps(entry, indent=2)}")
+        entry = save_playlist(clean_name, args.description, cues, loop=not args.once)
+        print(f"Saved playlist '{clean_name}' ({len(cues)} cues): {json.dumps(entry, indent=2)}")
     elif args.action == "add-cue":
         pls = load_playlists(strict=True)
-        if args.name not in pls:
+        matched = lookup_key(args.name, pls)
+        if matched is None:
             sys.exit(f"Playlist '{args.name}' not found.")
-        _base, res_var, saved_mods, _meta = resolve_preset(args.preset, variant_override=args.variant)
+        _base, res_var, saved_mods, meta = resolve_preset(args.preset, variant_override=args.variant)
         merged_mods = _mods_from_args(args, base_mods=saved_mods)
         cue = {
-            "preset": args.preset,
+            "preset": meta["name"],
             "duration_sec": args.duration,
             "transition_sec": args.transition,
             "modifiers": merged_mods.to_dict(),
         }
         if res_var:
             cue["variant"] = res_var
-        pl = pls[args.name]
+        pl = pls[matched]
         cues = list(pl.get("cues", [])) + [cue]
-        save_playlist(args.name, pl.get("description", ""), cues, loop=pl.get("loop", True))
-        print(f"Added cue #{len(cues)} ({args.preset}) to playlist '{args.name}'.")
+        save_playlist(matched, pl.get("description", ""), cues, loop=pl.get("loop", True))
+        print(f"Added cue #{len(cues)} ({meta['name']}) to playlist '{matched}'.")
 
 
 def cmd_ctl(args):
     action = args.action
-    payload = {}
     if action == "status":
         payload = {"cmd": "status"}
     elif action == "preset":
@@ -542,7 +509,35 @@ def cmd_ctl(args):
         print(resp.get("message") or "OK")
 
 
+def _parse_deploy_target(raw_target: str, explicit_variant: Optional[str]):
+    """Parse 'playlist:<name>', 'preset:<name>', '<preset>:<variant>', or '<preset>' cleanly."""
+    if raw_target.startswith("playlist:"):
+        name = raw_target.split(":", 1)[1].strip()
+        if not name:
+            raise ValueError("Missing playlist name after 'playlist:'")
+        if explicit_variant is not None:
+            raise ValueError("--variant cannot be combined with a playlist target")
+        return "playlist", name, None
+    if raw_target.startswith("preset:"):
+        rest = raw_target.split(":", 1)[1].strip()
+        if not rest:
+            raise ValueError("Missing preset name after 'preset:'")
+        raw_target = rest
+
+    inline_var = None
+    target_name = raw_target
+    if ":" in raw_target:
+        target_name, inline_var = [p.strip() for p in raw_target.split(":", 1)]
+        if not target_name or not inline_var:
+            raise ValueError(f"Invalid target '{raw_target}' (expected '<preset>:<variant>' or 'playlist:<name>')")
+        if explicit_variant is not None and explicit_variant != inline_var:
+            raise ValueError(f"Conflicting variants: inline '{inline_var}' vs --variant '{explicit_variant}'")
+    return "preset", target_name, explicit_variant if explicit_variant is not None else inline_var
+
+
 def cmd_deploy(args):
+    from cli import deploy
+
     if args.action == "stop":
         actions = deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True)
         if args.uninstall_agent:
@@ -551,15 +546,18 @@ def cmd_deploy(args):
         print("\n".join(actions) if actions else "No running streamers or LaunchAgents found.")
         return
 
-    mode = "playlist" if args.target.startswith("playlist:") else "preset"
-    target_name = args.target.split(":", 1)[1] if ":" in args.target else args.target
-    resolved_var = args.variant
+    mode, target_name, variant_req = _parse_deploy_target(args.target, args.variant)
     if mode == "preset":
-        _base, resolved_var, saved_mods, _meta = resolve_preset(target_name, variant_override=args.variant)
+        _base, resolved_var, saved_mods, meta = resolve_preset(target_name, variant_override=variant_req)
+        target_name = meta["name"]
         mods = _mods_from_args(args, base_mods=saved_mods).to_dict()
     else:
-        if target_name not in load_playlists():
+        pls = load_playlists()
+        matched = lookup_key(target_name, pls)
+        if matched is None:
             sys.exit(f"Unknown playlist '{target_name}'")
+        target_name = matched
+        resolved_var = None
         mods = None
 
     if args.action == "daemon":
@@ -588,33 +586,60 @@ def cmd_wizard(args):
     wizard.run_wizard(track=args.track, skip_lan_probe=args.no_lan)
 
 
+def _validate_tui_flags(args):
+    if args.preview and args.live:
+        raise ValueError("--preview cannot be combined with --live")
+    if args.preview and args.takeover:
+        raise ValueError("--preview cannot be combined with --takeover")
+    if args.preset and args.playlist:
+        raise ValueError("--preset and --playlist are mutually exclusive")
+    if args.variant and args.playlist:
+        raise ValueError("--variant cannot be combined with --playlist")
+
+
 def cmd_tui(args):
+    from cli import deploy
+
+    _validate_tui_flags(args)
+
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         sys.exit("Interactive TUI requires a TTY. Use subcommands (list, status, play, orchestrate, preset, playlist, deploy) in non-interactive shells.")
 
     external = deploy.scan_running_streamers(exclude_pid=os.getpid())
-    want_live = False
     if args.preview:
         want_live = False
     elif args.takeover:
         deploy.stop_conflicting_streamers(exclude_pid=os.getpid(), unload_agents=True)
         external = []
         want_live = True
-    elif args.live or not external:
+    elif args.live:
+        if external:
+            pids = ", ".join(f"{p['pid']} ({p['kind']})" for p in external[:3])
+            raise LiveOwnershipError(
+                f"Cannot start --live TUI while UDP 56700 is owned by PID {pids}. "
+                "Use --takeover to replace it, or omit --live to open in safe preview mode."
+            )
         want_live = True
     else:
-        # External streamer already owns the wall -> open in safe preview mode until user presses [d] -> 1
-        want_live = False
+        # Default launch: live when clear, graceful safe preview when another streamer owns UDP 56700
+        want_live = not bool(external)
+
+    from lib.fx_registry import OrchestratorEngine
 
     engine = OrchestratorEngine(fps=args.fps, target=args.device, live=want_live)
     if args.preset:
         engine.load_preset(args.preset, variant=args.variant, transition_sec=0.0)
+    elif args.variant:
+        engine.load_preset("solstice", variant=args.variant, transition_sec=0.0)
     elif args.playlist:
         engine.start_playlist(args.playlist)
 
     from cli.tui import InteractiveStudioTUI
 
     tui = InteractiveStudioTUI(engine, external_streamers=external)
+    if args.live:
+        # Enforce mutex upfront before entering alt-screen if --live was explicitly requested
+        tui._live_lock.set_live(True)
     tui.run()
 
 
@@ -654,12 +679,11 @@ def _add_ctl_subcommands(ctl_sub):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    _ensure_engine_imports()
     parser = argparse.ArgumentParser(
         prog="lifx-studio",
         description="Interactive CLI for deploying, modifying, and orchestrating LIFX Lighting Studio FX presets",
     )
-    parser.add_argument("--live", action="store_true", help="Launch TUI in live LAN streaming mode")
+    parser.add_argument("--live", action="store_true", help="Require live LAN streaming mode (exits non-zero if occupied; use --takeover to replace)")
     parser.add_argument("--preview", action="store_true", help="Launch TUI in safe virtual preview mode (zero UDP)")
     parser.add_argument("--takeover", action="store_true", help="Stop conflicting streamers and take over live LAN on startup")
     parser.add_argument("--preset", default=None, help="Initial preset to load in TUI")
@@ -670,16 +694,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="subcommand")
 
-    # list
     p_list = sub.add_parser("list", help="List built-in presets, custom presets, and playlists")
     p_list.set_defaults(func=cmd_list)
 
-    # status
     p_status = sub.add_parser("status", help="Inspect live LAN fixtures, running streamers, daemon, and LaunchAgents")
     p_status.add_argument("--no-lan", action="store_true", help="Skip LAN UDP discovery")
     p_status.set_defaults(func=cmd_status)
 
-    # play
     p_play = sub.add_parser("play", help="Stream a built-in or custom preset in the foreground")
     p_play.add_argument("preset", help="Preset name (built-in or custom)")
     _add_modifier_args(p_play, use_none_defaults=True)
@@ -690,7 +711,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_play.add_argument("--dry-seconds", type=_finite_float, default=12.0, help="Duration for --dry-run (default: 12s)")
     p_play.set_defaults(func=cmd_play)
 
-    # orchestrate
     p_orch = sub.add_parser("orchestrate", help="Run a multi-cue playlist with smooth cross-dissolves")
     p_orch.add_argument("playlist", help="Playlist name from config/playlists.json")
     p_orch.add_argument("--once", action="store_true", help="Play once instead of looping")
@@ -701,12 +721,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_orch.add_argument("--dry-seconds", type=_finite_float, default=20.0)
     p_orch.set_defaults(func=cmd_orchestrate)
 
-    # preset CRUD
     p_pre = sub.add_parser("preset", help="Create, inspect, or delete custom modified presets")
     pre_sub = p_pre.add_subparsers(dest="action", required=True)
     pre_save = pre_sub.add_parser("save", help="Save a custom modified preset")
     pre_save.add_argument("name", help="New custom preset name")
-    pre_save.add_argument("--base", required=True, choices=list(BUILTIN_PRESETS.keys()))
+    pre_save.add_argument("--base", required=True, choices=list(BUILTIN_PRESET_NAMES))
     pre_save.add_argument("--description", default="")
     _add_modifier_args(pre_save)
     pre_show = pre_sub.add_parser("show", help="Show preset details & modifiers")
@@ -715,7 +734,6 @@ def build_parser() -> argparse.ArgumentParser:
     pre_del.add_argument("name")
     p_pre.set_defaults(func=cmd_preset)
 
-    # playlist CRUD
     p_pl = sub.add_parser("playlist", help="Create, inspect, append cues to, or delete playlists")
     pl_sub = p_pl.add_subparsers(dest="action", required=True)
     pl_show = pl_sub.add_parser("show", help="Show playlist JSON")
@@ -735,18 +753,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_modifier_args(pl_add, use_none_defaults=True)
     p_pl.set_defaults(func=cmd_playlist)
 
-    # ctl / control (live daemon IPC control)
     p_ctl = sub.add_parser("ctl", aliases=["control"], help="Inspect or hot-control a running local studio daemon over Unix IPC")
     ctl_sub = p_ctl.add_subparsers(dest="action", required=True)
     _add_ctl_subcommands(ctl_sub)
     p_ctl.set_defaults(func=cmd_ctl)
 
-    # deploy
     p_dep = sub.add_parser("deploy", help="Deploy preset/playlist as background daemon or macOS LaunchAgent, or stop")
     dep_sub = p_dep.add_subparsers(dest="action", required=True)
     for act in ("daemon", "launchagent"):
-        dp = dep_sub.add_parser(act, help=f"Deploy as {act} (target: <preset> or playlist:<name>)")
-        dp.add_argument("target", help="Preset name or 'playlist:<name>'")
+        dp = dep_sub.add_parser(act, help=f"Deploy as {act} (target: <preset>, <preset>:<variant>, or playlist:<name>)")
+        dp.add_argument("target", help="Preset name, '<preset>:<variant>', or 'playlist:<name>'")
         _add_modifier_args(dp, use_none_defaults=True)
         dp.add_argument("--fps", type=_finite_float, default=20.0)
         dp.add_argument("--device", default="all")
@@ -756,7 +772,6 @@ def build_parser() -> argparse.ArgumentParser:
     dep_stop.add_argument("--uninstall-agent", action="store_true", help="Also remove LaunchAgent plist file")
     p_dep.set_defaults(func=cmd_deploy)
 
-    # wizard
     p_wiz = sub.add_parser("wizard", help="Guided interactive wizard (mood, fx, show, deploy)")
     p_wiz.add_argument(
         "track",
@@ -768,7 +783,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_wiz.add_argument("--no-lan", action="store_true", help="Skip live LAN discovery probe during deploy wizard")
     p_wiz.set_defaults(func=cmd_wizard)
 
-    # internal daemon runner
     p_int = sub.add_parser("_daemon", help=argparse.SUPPRESS)
     p_int.add_argument("--mode", choices=("preset", "playlist"), required=True)
     p_int.add_argument("--target", required=True)
@@ -783,41 +797,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main():
-    argv = sys.argv[1:]
-    # Fast-path for IPC control and `deploy stop` (avoids importing all 9 effect modules)
-    if argv and argv[0] in ("ctl", "control"):
-        fast = argparse.ArgumentParser(prog=f"lifx-studio {argv[0]}")
-        ctl_sub = fast.add_subparsers(dest="action", required=True)
-        _add_ctl_subcommands(ctl_sub)
-        args = fast.parse_args(argv[1:])
-        try:
-            cmd_ctl(args)
-        except (ValueError, DaemonIPCError) as exc:
-            sys.stderr.write(f"Error: {exc}\n")
-            sys.exit(1)
-        return
-
-    if len(argv) >= 2 and argv[0] == "deploy" and argv[1] == "stop":
-        fast = argparse.ArgumentParser(prog="lifx-studio deploy stop")
-        fast.add_argument("--uninstall-agent", action="store_true", help="Also remove LaunchAgent plist file")
-        args = fast.parse_args(argv[2:])
-        args.action = "stop"
-        try:
-            cmd_deploy(args)
-        except (ValueError, DaemonIPCError) as exc:
-            sys.stderr.write(f"Error: {exc}\n")
-            sys.exit(1)
-        return
-
-    _ensure_engine_imports()
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(sys.argv[1:])
     try:
         if getattr(args, "func", None):
             args.func(args)
         else:
             cmd_tui(args)
-    except (ValueError, ConfigLoadError, DaemonIPCError) as exc:
+    except (ValueError, ConfigLoadError, DaemonIPCError, LiveOwnershipError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         sys.exit(1)
 

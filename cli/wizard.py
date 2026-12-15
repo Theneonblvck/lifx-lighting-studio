@@ -1,5 +1,5 @@
 """
-Guided Interactive Wizard for LIFX Lighting Studio.
+Guided Interactive Wizard for LIFX Lighting Studio (L5).
 
 Provides four visual, step-by-step interactive flows with live 24-bit TrueColor
 dual-tube previews right in the terminal (zero external dependencies):
@@ -21,7 +21,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from cli import deploy
-from cli.tui import (
+from cli.term import (
     BOLD,
     DIM,
     FG_AMBER,
@@ -31,6 +31,7 @@ from cli.tui import (
     FG_ROSE,
     FG_WHITE,
     RESET,
+    format_daemon_telemetry_lines,
     render_tube_bar,
     sanitize_display_text,
     visible_truncate,
@@ -49,7 +50,8 @@ from lib.fx_registry import (
     save_playlist,
     validate_identifier,
 )
-from lib.lan_engine import clamp, discover_multizone_fixtures
+from lib.lan_color import clamp
+from lib.lan_protocol import discover_multizone_fixtures
 
 
 def _term_cols() -> int:
@@ -80,6 +82,58 @@ class WizardCancelled(Exception):
 
 class WizardBack(Exception):
     """Raised when the user asks to go back one step."""
+
+
+# ---------------------------------------------------------------------------
+# Shared Deployment Handoff Helper (Deduplicates All 4 Wizard Tracks)
+# ---------------------------------------------------------------------------
+
+
+def _execute_deploy(
+    deploy_kind: str,
+    mode: str,
+    target_name: str,
+    result: dict,
+    variant: Optional[str] = None,
+    modifiers: Optional[dict] = None,
+    loop: bool = True,
+    before_deploy: Optional[Callable[[], None]] = None,
+    runtime_dir: Optional[str] = None,
+    leading_newline: bool = False,
+) -> dict:
+    """Release live ownership if needed, execute daemon/LaunchAgent deploy, and record outcome."""
+    if before_deploy:
+        before_deploy()
+    if deploy_kind == "daemon":
+        ok, msg, _pid = deploy.deploy_background_daemon(
+            mode,
+            target_name,
+            variant=variant,
+            modifiers=modifiers,
+            loop=loop,
+            exclude_pid=os.getpid(),
+            runtime_dir=runtime_dir,
+        )
+        deployed_tag = "daemon"
+    else:
+        ok, msg = deploy.install_launchagent(
+            mode,
+            target_name,
+            variant=variant,
+            modifiers=modifiers,
+            loop=loop,
+            dry_run=False,
+            exclude_pid=os.getpid(),
+            runtime_dir=runtime_dir,
+        )
+        deployed_tag = "launchagent"
+    prefix = "\n  " if leading_newline else "  "
+    print(f"{prefix}{FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
+    if ok:
+        result["deployed"] = deployed_tag
+    result["deploy_ok"] = ok
+    result["deploy_msg"] = msg
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +328,6 @@ def _ask_choice(
             num = int(raw)
             if 1 <= num <= len(options):
                 return options[num - 1][0]
-        # Also accept typing the key directly
         for key, _lbl, _det in options:
             if raw.lower() == key.lower():
                 return key
@@ -321,12 +374,7 @@ def wizard_mood(
     runtime_dir: Optional[str] = None,
 ) -> Optional[dict]:
     """4-step mood-driven FX recommender with live TrueColor preview, save, and deploy."""
-    state = {
-        "vibe": "hearth",
-        "brightness": 0.95,
-        "speed": 0.90,
-        "twist": "pure",
-    }
+    state = {"vibe": "hearth", "brightness": 0.95, "speed": 0.90, "twist": "pure"}
     step = 1
     while True:
         try:
@@ -373,11 +421,9 @@ def wizard_mood(
                 base_key, variant, mood_desc = MOOD_MAP[state["vibe"]]
                 mods = ModifierSpec(brightness=state["brightness"], speed=state["speed"])
                 if state["twist"] == "warmer":
-                    mods.kelvin_offset = -450.0
-                    mods.hue_shift = -8.0
+                    mods.kelvin_offset, mods.hue_shift = -450.0, -8.0
                 elif state["twist"] == "cooler":
-                    mods.kelvin_offset = 550.0
-                    mods.hue_shift = 12.0
+                    mods.kelvin_offset, mods.hue_shift = 550.0, 12.0
                 elif state["twist"] == "pastel":
                     mods.sat_scale = 0.70
                 elif state["twist"] == "invert":
@@ -437,39 +483,17 @@ def wizard_mood(
                     result["preset"] = cname
                     print(f"\n  {FG_GREEN}✓ Saved custom preset '{cname}' -> config/custom_presets.json{RESET}")
 
-                    if action == "deploy_daemon":
-                        if before_deploy:
-                            before_deploy()
-                        ok, msg, _pid = deploy.deploy_background_daemon(
+                    if action in ("deploy_daemon", "deploy_agent"):
+                        _execute_deploy(
+                            "daemon" if action == "deploy_daemon" else "launchagent",
                             "preset",
                             cname,
+                            result,
                             variant=variant,
                             modifiers=mods.to_dict(),
-                            exclude_pid=os.getpid(),
+                            before_deploy=before_deploy,
                             runtime_dir=runtime_dir,
                         )
-                        print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
-                        if ok:
-                            result["deployed"] = "daemon"
-                        result["deploy_ok"] = ok
-                        result["deploy_msg"] = msg
-                    elif action == "deploy_agent":
-                        if before_deploy:
-                            before_deploy()
-                        ok, msg = deploy.install_launchagent(
-                            "preset",
-                            cname,
-                            variant=variant,
-                            modifiers=mods.to_dict(),
-                            dry_run=False,
-                            exclude_pid=os.getpid(),
-                            runtime_dir=runtime_dir,
-                        )
-                        print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
-                        if ok:
-                            result["deployed"] = "launchagent"
-                        result["deploy_ok"] = ok
-                        result["deploy_msg"] = msg
 
                 if on_apply:
                     on_apply(result)
@@ -516,15 +540,15 @@ def wizard_fx(
 
             elif step == 2:
                 _banner("Custom FX Preset Builder", 2, 4, f"Sculpt modifiers for {base_key}{f' [{variant}]' if variant else ''}.")
-                mods = ModifierSpec(
-                    brightness=_ask_float("Brightness scale", mods.brightness, 0.15, 2.0, allow_back=True),
-                    speed=_ask_float("Speed scale", mods.speed, 0.20, 3.0, allow_back=True),
-                    hue_shift=_ask_float("Hue rotation degrees", mods.hue_shift, -180.0, 180.0, allow_back=True),
-                    sat_scale=_ask_float("Saturation multiplier", mods.sat_scale, 0.0, 1.5, allow_back=True),
-                    kelvin_offset=_ask_float("Kelvin shift", mods.kelvin_offset, -1500.0, 2000.0, allow_back=True),
-                    flip_vertical=_ask_bool("Flip Top ↔ Bottom vertical roles?", mods.flip_vertical, allow_back=True),
-                    mirror_horizontal=_ask_bool("Mirror horizontal Left ↔ Right flow?", mods.mirror_horizontal, allow_back=True),
-                ).clamped()
+                # Persist each slider as soon as entered so WizardBack never loses earlier entries
+                mods.brightness = _ask_float("Brightness scale", mods.brightness, 0.15, 2.0, allow_back=True)
+                mods.speed = _ask_float("Speed scale", mods.speed, 0.20, 3.0, allow_back=True)
+                mods.hue_shift = _ask_float("Hue rotation degrees", mods.hue_shift, -180.0, 180.0, allow_back=True)
+                mods.sat_scale = _ask_float("Saturation multiplier", mods.sat_scale, 0.0, 1.5, allow_back=True)
+                mods.kelvin_offset = _ask_float("Kelvin shift", mods.kelvin_offset, -1500.0, 2000.0, allow_back=True)
+                mods.flip_vertical = _ask_bool("Flip Top ↔ Bottom vertical roles?", mods.flip_vertical, allow_back=True)
+                mods.mirror_horizontal = _ask_bool("Mirror horizontal Left ↔ Right flow?", mods.mirror_horizontal, allow_back=True)
+                mods = mods.clamped()
                 step = 3
 
             elif step == 3:
@@ -583,39 +607,17 @@ def wizard_fx(
                     allow_back=False,
                 )
                 res = {"kind": "preset", "preset": cname, "base": base_key, "variant": variant, "modifiers": mods}
-                if next_act == "daemon":
-                    if before_deploy:
-                        before_deploy()
-                    ok, msg, _pid = deploy.deploy_background_daemon(
+                if next_act in ("daemon", "agent"):
+                    _execute_deploy(
+                        "daemon" if next_act == "daemon" else "launchagent",
                         "preset",
                         cname,
+                        res,
                         variant=variant,
                         modifiers=mods.to_dict(),
-                        exclude_pid=os.getpid(),
+                        before_deploy=before_deploy,
                         runtime_dir=runtime_dir,
                     )
-                    print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
-                    if ok:
-                        res["deployed"] = "daemon"
-                    res["deploy_ok"] = ok
-                    res["deploy_msg"] = msg
-                elif next_act == "agent":
-                    if before_deploy:
-                        before_deploy()
-                    ok, msg = deploy.install_launchagent(
-                        "preset",
-                        cname,
-                        variant=variant,
-                        modifiers=mods.to_dict(),
-                        dry_run=False,
-                        exclude_pid=os.getpid(),
-                        runtime_dir=runtime_dir,
-                    )
-                    print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
-                    if ok:
-                        res["deployed"] = "launchagent"
-                    res["deploy_ok"] = ok
-                    res["deploy_msg"] = msg
 
                 if on_apply:
                     on_apply(res)
@@ -749,38 +751,41 @@ def wizard_show(
                     step = 3
                     continue
 
-                # Add a cue
-                all_opts = []
-                for key, meta in BUILTIN_PRESETS.items():
-                    all_opts.append((key, f"{meta['title']} ({key})  {mini_swatch(key, meta['default_variant'])}", meta["category"]))
-                for cname, entry in sorted(load_custom_presets().items()):
-                    mods_c = ModifierSpec.from_dict(entry.get("modifiers"))
-                    all_opts.append((cname, f"★ {cname}  {mini_swatch(cname, entry.get('variant'), mods_c)}", f"custom/{entry['base']}"))
-                chosen = _ask_choice("Select preset for this cue", all_opts, default_idx=1, allow_back=True)
-                base_k, res_var, res_mods, meta = resolve_preset(chosen)
-                if meta["variants"] and not meta["custom"]:
-                    v_opts = [(v, v, "") for v in meta["variants"]]
-                    res_var = _ask_choice(f"Select {chosen} variant", v_opts, default_idx=1, allow_back=True)
-                hold = _ask_float("Hold duration (seconds)", 90.0, 5.0, 3600.0, allow_back=True)
-                xfade = _ask_float("Smooth cross-dissolve duration (seconds)", 8.0, 1.0, 30.0, allow_back=True)
-                cue_bri = _ask_float("Cue brightness scale", res_mods.brightness, 0.15, 2.0, allow_back=True)
-                cue = {
-                    "preset": chosen,
-                    "duration_sec": hold,
-                    "transition_sec": xfade,
-                    "modifiers": ModifierSpec(
-                        brightness=cue_bri,
-                        speed=res_mods.speed,
-                        hue_shift=res_mods.hue_shift,
-                        sat_scale=res_mods.sat_scale,
-                        kelvin_offset=res_mods.kelvin_offset,
-                        flip_vertical=res_mods.flip_vertical,
-                        mirror_horizontal=res_mods.mirror_horizontal,
-                    ).to_dict(),
-                }
-                if res_var:
-                    cue["variant"] = res_var
-                cues.append(cue)
+                # Wrap "Add a Cue" sub-prompts so typing 'b' returns to Step 2 without wiping cues
+                try:
+                    all_opts = []
+                    for key, meta in BUILTIN_PRESETS.items():
+                        all_opts.append((key, f"{meta['title']} ({key})  {mini_swatch(key, meta['default_variant'])}", meta["category"]))
+                    for cname, entry in sorted(load_custom_presets().items()):
+                        mods_c = ModifierSpec.from_dict(entry.get("modifiers"))
+                        all_opts.append((cname, f"★ {cname}  {mini_swatch(cname, entry.get('variant'), mods_c)}", f"custom/{entry['base']}"))
+                    chosen = _ask_choice("Select preset for this cue", all_opts, default_idx=1, allow_back=True)
+                    _base_k, res_var, res_mods, meta = resolve_preset(chosen)
+                    if meta["variants"] and not meta["custom"]:
+                        v_opts = [(v, v, "") for v in meta["variants"]]
+                        res_var = _ask_choice(f"Select {chosen} variant", v_opts, default_idx=1, allow_back=True)
+                    hold = _ask_float("Hold duration (seconds)", 90.0, 5.0, 3600.0, allow_back=True)
+                    xfade = _ask_float("Smooth cross-dissolve duration (seconds)", 8.0, 1.0, 30.0, allow_back=True)
+                    cue_bri = _ask_float("Cue brightness scale", res_mods.brightness, 0.15, 2.0, allow_back=True)
+                    cue = {
+                        "preset": chosen,
+                        "duration_sec": hold,
+                        "transition_sec": xfade,
+                        "modifiers": ModifierSpec(
+                            brightness=cue_bri,
+                            speed=res_mods.speed,
+                            hue_shift=res_mods.hue_shift,
+                            sat_scale=res_mods.sat_scale,
+                            kelvin_offset=res_mods.kelvin_offset,
+                            flip_vertical=res_mods.flip_vertical,
+                            mirror_horizontal=res_mods.mirror_horizontal,
+                        ).to_dict(),
+                    }
+                    if res_var:
+                        cue["variant"] = res_var
+                    cues.append(cue)
+                except WizardBack:
+                    continue
 
             elif step == 3:
                 _banner("Show / Playlist Orchestrator — Save & Deploy", 3, 3, f"Final review for '{pl_name}'.")
@@ -808,28 +813,16 @@ def wizard_show(
                     allow_back=False,
                 )
                 res = {"kind": "playlist", "playlist": pl_name}
-                if next_act == "daemon":
-                    if before_deploy:
-                        before_deploy()
-                    ok, msg, _pid = deploy.deploy_background_daemon(
-                        "playlist", pl_name, loop=loop, exclude_pid=os.getpid(), runtime_dir=runtime_dir
+                if next_act in ("daemon", "agent"):
+                    _execute_deploy(
+                        "daemon" if next_act == "daemon" else "launchagent",
+                        "playlist",
+                        pl_name,
+                        res,
+                        loop=loop,
+                        before_deploy=before_deploy,
+                        runtime_dir=runtime_dir,
                     )
-                    print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
-                    if ok:
-                        res["deployed"] = "daemon"
-                    res["deploy_ok"] = ok
-                    res["deploy_msg"] = msg
-                elif next_act == "agent":
-                    if before_deploy:
-                        before_deploy()
-                    ok, msg = deploy.install_launchagent(
-                        "playlist", pl_name, loop=loop, dry_run=False, exclude_pid=os.getpid(), runtime_dir=runtime_dir
-                    )
-                    print(f"  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
-                    if ok:
-                        res["deployed"] = "launchagent"
-                    res["deploy_ok"] = ok
-                    res["deploy_msg"] = msg
 
                 if on_apply:
                     on_apply(res)
@@ -881,23 +874,8 @@ def wizard_deploy(
                     print(f"{prefix_s}{DIM}{cmd_clean}{RESET}")
 
                 if telem:
-                    cstate = str(telem.get("connection_state") or "waiting").upper()
-                    paused_s = f" {FG_AMBER}[PAUSED]{RESET}" if telem.get("paused") else ""
-                    var_s = f" [{sanitize_display_text(telem['variant'])}]" if telem.get("variant") else ""
-                    d_hdr = (
-                        f"  {BOLD}Detached Daemon (Live IPC):{RESET} {FG_GREEN}{cstate}{RESET}{paused_s} "
-                        f"(PID {telem.get('pid')}, {telem.get('fixtures_count', 0)} fx, {telem.get('packets_sent', 0)} pkts)"
-                    )
-                    print(visible_truncate(d_hdr, cols))
-                    if telem.get("playlist"):
-                        d_act = (
-                            f"    Active: {FG_CYAN}{sanitize_display_text(telem['playlist'])}{RESET} "
-                            f"cue {telem.get('cue_index', 0) + 1}/{telem.get('cue_total', 0)} "
-                            f"({telem.get('cue_remaining_sec', 0.0):.1f}s left)"
-                        )
-                    else:
-                        d_act = f"    Active: {BOLD}{sanitize_display_text(telem.get('preset'))}{RESET}{FG_CYAN}{var_s}{RESET}"
-                    print(visible_truncate(d_act, cols))
+                    for ln in format_daemon_telemetry_lines(telem, cols=cols, indent="  ", include_modifiers=False):
+                        print(ln)
                 else:
                     dstate = deploy.read_daemon_state(runtime_dir=runtime_dir)
                     if dstate:
@@ -997,31 +975,18 @@ def wizard_deploy(
                 if not _ask_bool("Confirm deployment? (Existing LIFX streamers will be stopped cleanly)", default=True, allow_back=True):
                     raise WizardCancelled()
 
-                if before_deploy:
-                    before_deploy()
-                if deploy_mode == "daemon":
-                    ok, msg, _pid = deploy.deploy_background_daemon(
-                        target_mode,
-                        target_name,
-                        variant=variant,
-                        modifiers=mods,
-                        exclude_pid=os.getpid(),
-                        runtime_dir=runtime_dir,
-                    )
-                else:
-                    ok, msg = deploy.install_launchagent(
-                        target_mode,
-                        target_name,
-                        variant=variant,
-                        modifiers=mods,
-                        dry_run=False,
-                        exclude_pid=os.getpid(),
-                        runtime_dir=runtime_dir,
-                    )
-                print(f"\n  {FG_GREEN if ok else FG_ROSE}{msg}{RESET}")
-                res = {"kind": target_mode, target_mode: target_name, "variant": variant, "deploy_ok": ok, "deploy_msg": msg}
-                if ok:
-                    res["deployed"] = deploy_mode
+                res = {"kind": target_mode, target_mode: target_name, "variant": variant}
+                _execute_deploy(
+                    deploy_mode,
+                    target_mode,
+                    target_name,
+                    res,
+                    variant=variant,
+                    modifiers=mods,
+                    before_deploy=before_deploy,
+                    runtime_dir=runtime_dir,
+                    leading_newline=True,
+                )
                 if on_apply:
                     on_apply(res)
                 return res

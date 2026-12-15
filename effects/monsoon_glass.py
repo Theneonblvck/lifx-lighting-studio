@@ -182,75 +182,70 @@ class MonsoonGlassRenderer:
         cloud = self._distant_cloud_swell(t)
         raw = []
         raw_append = raw.append
-        n_minus_1 = float(max(1, self.zone_count - 1))
+        zc = self.zone_count
+        inv_n = 1.0 / float(max(1, zc - 1))
         two_pi = 2.0 * math.pi
-        cos_fn = math.cos
-        sin_fn = math.sin
-        exp_fn = math.exp
+        cos = math.cos
+        sin = math.sin
+        exp = math.exp
+        sample_pal = sample_palette
         top_phase = 0.22 if self.is_top else 0.0
-        t_33 = t / 33.0
-        t_185 = t / 18.5
-        bri_scale = self.brightness
-        inv_front_sq = -0.5 / (0.85 * 0.85)
-        inv_back_sq = -0.5 / (2.15 * 2.15)
+        t_w1 = -t / 33.0 + top_phase
+        t_w2 = t / 18.5
 
+        # Hoist per-frame bead envelope once per bead (instead of 24x inside zone loop)
         active_beads = []
         for b in self.beads:
-            u_b_age = b.age / b.life
-            if u_b_age < 0.0:
-                u_b_age = 0.0
-            elif u_b_age > 1.0:
-                u_b_age = 1.0
-            env = sin_fn(math.pi * u_b_age) ** 1.5
+            bu = b.age / b.life
+            bu = 0.0 if bu < 0.0 else (1.0 if bu > 1.0 else bu)
+            env = sin(math.pi * bu) ** 1.5
             if env >= 0.01:
-                active_beads.append((b.pos, b.direction, env * b.intensity, sample_palette(BOKEH_STOPS, b.tone)))
+                active_beads.append((b.pos, b.direction, env * b.intensity, sample_pal(BOKEH_STOPS, b.tone)))
 
-        for z in range(self.zone_count):
-            u = z / n_minus_1
-            # Slow wind-blown rain curtain across wet glass
-            w1 = 0.5 + 0.5 * cos_fn(two_pi * (u * 1.15 - t_33 + top_phase))
-            w2 = 0.5 + 0.5 * sin_fn(two_pi * (u * 2.1 + t_185))
-            bed_t = 0.18 + 0.52 * w1 + 0.26 * w2
-            col = sample_palette(RAIN_CANOPY, bed_t)
+        inv_front2 = -0.5 / (0.85 * 0.85)
+        inv_trail2 = -0.5 / (2.15 * 2.15)
+        if cloud is not None:
+            c_z, c_sig, c_gain = cloud
+            c_max_d = c_sig * 3.0
+            c_inv2 = -0.5 / (c_sig * c_sig)
+            c_gain_s = c_gain * 0.72
+        else:
+            c_z = c_max_d = c_inv2 = c_gain_s = 0.0
+
+        for z in range(zc):
+            u = z * inv_n
+            w1 = 0.5 + 0.5 * cos(two_pi * (u * 1.15 + t_w1))
+            w2 = 0.5 + 0.5 * sin(two_pi * (u * 2.1 + t_w2))
+            col = sample_pal(RAIN_CANOPY, 0.18 + 0.52 * w1 + 0.26 * w2)
 
             # Layer 2: Warm streetlamp bokeh droplets refracted through glass
-            # Blend via a clean desaturated white/silver bridge so indigo -> amber never turns muddy green
             max_bead_w = 0.0
             best_bokeh = None
-            for b_pos, b_dir, b_amp, b_col in active_beads:
+            for b_pos, b_dir, b_env_int, b_col in active_beads:
                 delta = (z - b_pos) * b_dir
-                if delta > 0.0:
-                    w = b_amp * exp_fn(delta * delta * inv_front_sq)
-                else:
-                    w = b_amp * exp_fn(delta * delta * inv_back_sq)
+                spatial = exp(delta * delta * (inv_front2 if delta > 0.0 else inv_trail2))
+                w = b_env_int * spatial
                 if w > max_bead_w:
                     max_bead_w = w
                     best_bokeh = b_col
             if best_bokeh is not None and max_bead_w > 1e-4:
-                u_b = max_bead_w * 0.92
-                if u_b > 1.0:
-                    u_b = 1.0
-                col = blend_bokeh_bridge(col, best_bokeh, u_b)
+                bw = max_bead_w * 0.92
+                col = blend_bokeh_bridge(col, best_bokeh, 1.0 if bw > 1.0 else bw)
 
             # Layer 3: Soft distant sheet-cloud horizon veil
             if cloud is not None:
-                c_z, c_sig, c_gain = cloud
                 d = abs(z - c_z)
-                if d <= c_sig * 3.0:
-                    spatial = exp_fn(-0.5 * (d / c_sig) ** 2)
-                    cw = c_gain * spatial * 0.72
+                if d <= c_max_d:
+                    cw = c_gain_s * exp(d * d * c_inv2)
                     if cw > 1.0:
                         cw = 1.0
                     if cw > 0.008:
                         col = interp_hsbk(col, CLOUD_VEIL, cw, ease=True)
 
             h, s, b_val, k = col
-            b_val = b_val * bri_scale
-            if b_val < 0.05:
-                b_val = 0.05
-            elif b_val > 0.86:
-                b_val = 0.86
-            raw_append((h, s, b_val, k))
+            bv = b_val * self.brightness
+            bv = 0.05 if bv < 0.05 else (0.86 if bv > 0.86 else bv)
+            raw_append((h, s, bv, k))
 
         return self.damper.smooth(raw, dt)
 

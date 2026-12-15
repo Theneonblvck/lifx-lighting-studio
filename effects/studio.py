@@ -20,7 +20,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from lib.fx_registry import BUILTIN_PRESETS, resolve_preset
-from lib.lan_engine import run_dry_check, run_live_effect
+from lib.lan_engine import LiveOwnershipError, UdpMutexLock, run_dry_check, run_live_effect
 
 
 def build_renderer_factory(preset_name: str, variant: str = None):
@@ -70,15 +70,24 @@ def main():
     if args.dry_run:
         run_dry_check(title, description, factory, brightness=args.brightness, speed=args.speed, fps=args.fps)
     else:
-        run_live_effect(
-            title,
-            factory,
-            brightness=args.brightness,
-            speed=args.speed,
-            fps=args.fps,
-            fade_factor=fade_factor,
-            target=args.device,
-        )
+        mutex = UdpMutexLock(kind="fx-script")
+        try:
+            mutex.acquire()
+        except LiveOwnershipError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        try:
+            run_live_effect(
+                title,
+                factory,
+                brightness=args.brightness,
+                speed=args.speed,
+                fps=args.fps,
+                fade_factor=fade_factor,
+                target=args.device,
+            )
+        finally:
+            mutex.release()
 
 
 if __name__ == "__main__":

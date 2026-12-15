@@ -36,7 +36,7 @@ if ROOT_DIR not in sys.path:
 from cli import deploy, tui, wizard
 from lib import daemon_ipc, fx_registry, lan_engine
 from tests.mock_lifx import MockLifxFixture
-from tests._parallel import consume_pre_run, pre_run_module
+from tests._parallel import consume_pre_run, fork_heavy, pre_run_module
 
 PYTHON = sys.executable
 
@@ -655,7 +655,7 @@ class TestSprint04CrashProofOpsAndDaemonAwareness(unittest.TestCase):
                 try:
                     with mock.patch.object(sys, "stdin", slave_in), \
                          mock.patch.object(sys, "stdout", slave_out), \
-                         mock.patch.object(slave_in, "readline", side_effect=RuntimeError("prompt crash")):
+                         mock.patch.object(ctrl, "_read_cooked_line", side_effect=RuntimeError("prompt crash")):
                         ctrl._enter_raw()
                         try:
                             with self.assertRaises(RuntimeError):
@@ -684,12 +684,13 @@ class TestSprint04CrashProofOpsAndDaemonAwareness(unittest.TestCase):
 
 
 def setUpModule():
-    pre_run_module(__name__, (), max_workers=2)
+    pre_run_module(__name__, max_workers=2)
 
 
 class TestSprint04RealPTYAndWizardSuite(unittest.TestCase):
     """Parallelized real-PTY TUI, hostile fuzz, restore, live daemon IPC & 4-track Wizard."""
 
+    @fork_heavy(priority=115)
     def test_pty_parallel_tui_resize_fuzz_restore_daemon_and_wizard_4_tracks(self):
         if consume_pre_run(self):
             return

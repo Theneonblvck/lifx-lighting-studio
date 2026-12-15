@@ -41,6 +41,8 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from lib.lan_engine import (
+    LiveOwnershipError,
+    UdpMutexLock,
     ZoneDamper,
     clamp,
     det_hash,
@@ -223,22 +225,6 @@ class SolsticeCompositor:
         self.rng = rng
 
         # Per-zone temporal EMA smoothing damper (wall-time decoupled from speed)
-        # Precompute stop-segment deltas for fast zero-overhead C2 palette sampling
-        def _prep_segs(stops):
-            segs = []
-            for idx in range(len(stops) - 1):
-                h0, s0, b0, k0 = stops[idx]
-                h1, s1, b1, k1 = stops[idx + 1]
-                dh = (h1 - h0) % 360.0
-                if dh > 180.0:
-                    dh -= 360.0
-                segs.append((h0, dh, s0, s1 - s0, b0, b1 - b0, k0, k1 - k0))
-            return (segs, len(segs), stops[-1])
-
-        self._bed_prep = _prep_segs(palette["bed"])
-        self._ra_prep = _prep_segs(palette["ribbon_a"])
-        self._rb_prep = _prep_segs(palette["ribbon_b"])
-        self._bloom_prep = _prep_segs(palette["bloom"])
         self.damper = ZoneDamper(self.zone_count, tau=0.22)
 
     def _bloom_contribution(self, t_local: float, slot_period: float, duty: float, salt_offset: int):
@@ -294,198 +280,92 @@ class SolsticeCompositor:
 
         # Update Layer 5 Ornstein-Uhlenbeck continuous shimmer (frozen when paused/zero dt)
         dt_eff = (dt * self.speed_scale) if sim_dt is None else (sim_dt * p["tempo"])
+        shimmer_bri = self.shimmer_bri
+        shimmer_hue = self.shimmer_hue
+        zc = self.zone_count
         if dt > 0.0 and dt_eff > 0.0:
             decay = math.exp(-dt_eff / 3.8)
             noise_scale = math.sqrt(max(0.0, 1.0 - decay * decay))
-            for i in range(self.zone_count):
-                self.shimmer_bri[i] = clamp(
-                    self.shimmer_bri[i] * decay + self.rng.gauss(0.0, 0.012) * noise_scale,
-                    -0.022,
-                    0.022,
-                )
-                self.shimmer_hue[i] = clamp(
-                    self.shimmer_hue[i] * decay + self.rng.gauss(0.0, 0.85) * noise_scale,
-                    -1.6,
-                    1.6,
-                )
+            gauss = self.rng.gauss
+            for i in range(zc):
+                sb = shimmer_bri[i] * decay + gauss(0.0, 0.012) * noise_scale
+                shimmer_bri[i] = -0.022 if sb < -0.022 else (0.022 if sb > 0.022 else sb)
+                sh = shimmer_hue[i] * decay + gauss(0.0, 0.85) * noise_scale
+                shimmer_hue[i] = -1.6 if sh < -1.6 else (1.6 if sh > 1.6 else sh)
 
         raw_zones = []
         raw_append = raw_zones.append
-        n_minus_1 = float(max(1, self.zone_count - 1))
-        inv_n1 = 1.0 / n_minus_1
+        inv_n = 1.0 / float(max(1, zc - 1))
         two_pi = 2.0 * math.pi
-        cos_fn = math.cos
-        sin_fn = math.sin
-        exp_fn = math.exp
-        bed_segs, bed_n, bed_last = self._bed_prep
-        ra_segs, ra_n, ra_last = self._ra_prep
-        rb_segs, rb_n, rb_last = self._rb_prep
-        bl_segs, bl_n, bl_last = self._bloom_prep
+        sin = math.sin
+        cos = math.cos
+        exp = math.exp
+        sample_pal = sample_palette
+        interp = interp_hsbk
+        bed_stops = p["bed"]
+        ra_stops = p["ribbon_a"]
+        rb_stops = p["ribbon_b"]
         bloom_stops = p["bloom"]
         bri_floor = p["bri_floor"]
         bri_ceil = p["bri_ceil"]
         bri_scale = self.brightness_scale
-        bri_lo = bri_floor * bri_scale
-        if bri_lo < 0.03:
-            bri_lo = 0.03
-        bri_hi = bri_ceil * bri_scale
-        if bri_hi > 0.92:
-            bri_hi = 0.92
-        incand_span = max(0.05, bri_ceil - bri_floor)
-        inv_incand_span = 1.0 / incand_span
-        phase_off = self.phase_offset
+        bri_lo = max(0.03, bri_floor * bri_scale)
+        bri_hi = min(0.92, bri_ceil * bri_scale)
+        inv_incand_span = 1.0 / max(0.05, bri_ceil - bri_floor)
         hue_bias = self.hue_bias
-        bri_bias = self.bri_bias
         sat_bias = self.sat_bias
-        shim_h = self.shimmer_hue
-        shim_b = self.shimmer_bri
+        bri_gain_bias = breath_gain * self.bri_bias
+        phase = self.phase_offset
+        t_bed_fwd = -t / 73.0 + phase
+        t_bed_rev = t / 47.0 + phase * 0.5
+        t_ra = -t / 29.3 + phase * 0.7
+        t_rb = t / 19.9 + 0.31
+        bed_base = 0.14 + 0.18 * mood_tide
         bloom_cols = [
-            (cz, sig * 3.0, -0.5 / ((0.5 if sig < 0.5 else sig) ** 2), env * 0.68, sample_palette(bloom_stops, tone))
+            (cz, sig * 3.0, -0.5 / (max(0.5, sig) ** 2), env * 0.68, sample_pal(bloom_stops, tone))
             for (cz, sig, env, tone) in active_blooms
         ]
-        t_73 = -t / 73.0 + phase_off
-        t_47 = t / 47.0 + phase_off * 0.5
-        t_293 = -t / 29.3 + phase_off * 0.7
-        t_199 = t / 19.9 + 0.31
-        bed_base = 0.14 + 0.18 * mood_tide
-        bg_bb = breath_gain * bri_bias
 
-        for z in range(self.zone_count):
-            u = z * inv_n1  # normalized position [0, 1]
+        for z in range(zc):
+            u = z * inv_n
 
-            # ── Layer 1: Thermal Bed (counter-flowing macro warm waves) ──
-            bed_fwd = 0.5 + 0.5 * cos_fn(two_pi * (u * 0.85 + t_73))
-            bed_rev = 0.5 + 0.5 * sin_fn(two_pi * (u * 1.15 + t_47))
-            bt = bed_base + 0.44 * bed_fwd + 0.26 * bed_rev
-            if bt <= 0.0:
-                h, s, b, k = bed_segs[0][0], bed_segs[0][2], bed_segs[0][4], bed_segs[0][6]
-            elif bt >= 1.0:
-                h, s, b, k = bed_last
-            else:
-                sc = bt * bed_n
-                ix = int(sc)
-                fr = sc - ix
-                u2 = fr * fr * fr * (fr * (fr * 6.0 - 15.0) + 10.0)
-                h0, dh, s0, ds, b0, db, k0, dk = bed_segs[ix]
-                h = (h0 + dh * u2) % 360.0
-                s = s0 + ds * u2
-                b = b0 + db * u2
-                k = k0 + dk * u2
+            # Layer 1: Thermal Bed (counter-flowing macro warm waves)
+            bed_fwd = 0.5 + 0.5 * cos(two_pi * (u * 0.85 + t_bed_fwd))
+            bed_rev = 0.5 + 0.5 * sin(two_pi * (u * 1.15 + t_bed_rev))
+            col = sample_pal(bed_stops, bed_base + 0.44 * bed_fwd + 0.26 * bed_rev)
 
-            # ── Layer 2: Convection Ribbons (two counter-drifting warm silk veins) ──
-            rib_a_wave = 0.5 + 0.5 * cos_fn(two_pi * (u * 1.25 + t_293))
-            rib_b_wave = 0.5 + 0.5 * sin_fn(two_pi * (u * 1.45 + t_199))
-
+            # Layer 2: Convection Ribbons (two counter-drifting warm silk veins)
+            rib_a_wave = 0.5 + 0.5 * cos(two_pi * (u * 1.25 + t_ra))
+            rib_b_wave = 0.5 + 0.5 * sin(two_pi * (u * 1.45 + t_rb))
             rib_a_lobe = rib_a_wave ** 2.2
             rib_b_lobe = rib_b_wave ** 2.4
 
-            # Ribbon A sample + C2 ease blend
-            rt = 0.15 + 0.85 * rib_a_wave
-            if rt >= 1.0:
-                h1, s1, b1, k1 = ra_last
-            else:
-                sc = rt * ra_n
-                ix = int(sc)
-                fr = sc - ix
-                u2 = fr * fr * fr * (fr * (fr * 6.0 - 15.0) + 10.0)
-                h0, dh, s0, ds, b0, db, k0, dk = ra_segs[ix]
-                h1, s1, b1, k1 = (h0 + dh * u2) % 360.0, s0 + ds * u2, b0 + db * u2, k0 + dk * u2
-            w = rib_a_lobe * 0.54
-            if w > 0.0:
-                if w > 1.0:
-                    w = 1.0
-                uw = w * w * w * (w * (w * 6.0 - 15.0) + 10.0)
-                dh = (h1 - h) % 360.0
-                if dh > 180.0:
-                    dh -= 360.0
-                h = (h + dh * uw) % 360.0
-                s = s + (s1 - s) * uw
-                b = b + (b1 - b) * uw
-                k = k + (k1 - k) * uw
-
-            # Ribbon B sample + C2 ease blend
-            rt = 0.15 + 0.85 * rib_b_wave
-            if rt >= 1.0:
-                h1, s1, b1, k1 = rb_last
-            else:
-                sc = rt * rb_n
-                ix = int(sc)
-                fr = sc - ix
-                u2 = fr * fr * fr * (fr * (fr * 6.0 - 15.0) + 10.0)
-                h0, dh, s0, ds, b0, db, k0, dk = rb_segs[ix]
-                h1, s1, b1, k1 = (h0 + dh * u2) % 360.0, s0 + ds * u2, b0 + db * u2, k0 + dk * u2
-            w = rib_b_lobe * 0.46
-            if w > 0.0:
-                if w > 1.0:
-                    w = 1.0
-                uw = w * w * w * (w * (w * 6.0 - 15.0) + 10.0)
-                dh = (h1 - h) % 360.0
-                if dh > 180.0:
-                    dh -= 360.0
-                h = (h + dh * uw) % 360.0
-                s = s + (s1 - s) * uw
-                b = b + (b1 - b) * uw
-                k = k + (k1 - k) * uw
+            col = interp(col, sample_pal(ra_stops, 0.15 + 0.85 * rib_a_wave), rib_a_lobe * 0.54, True)
+            col = interp(col, sample_pal(rb_stops, 0.15 + 0.85 * rib_b_wave), rib_b_lobe * 0.46, True)
 
             cross_crest = rib_a_lobe * rib_b_lobe
             if cross_crest > 0.02:
-                rt = 0.35 + 0.45 * cross_crest
-                if rt >= 1.0:
-                    h1, s1, b1, k1 = bl_last
-                else:
-                    sc = rt * bl_n
-                    ix = int(sc)
-                    fr = sc - ix
-                    u2 = fr * fr * fr * (fr * (fr * 6.0 - 15.0) + 10.0)
-                    h0, dh, s0, ds, b0, db, k0, dk = bl_segs[ix]
-                    h1, s1, b1, k1 = (h0 + dh * u2) % 360.0, s0 + ds * u2, b0 + db * u2, k0 + dk * u2
-                w = cross_crest * 0.55
-                if w > 1.0:
-                    w = 1.0
-                uw = w * w * w * (w * (w * 6.0 - 15.0) + 10.0)
-                dh = (h1 - h) % 360.0
-                if dh > 180.0:
-                    dh -= 360.0
-                h = (h + dh * uw) % 360.0
-                s = s + (s1 - s) * uw
-                b = b + (b1 - b) * uw
-                k = k + (k1 - k) * uw
+                col = interp(col, sample_pal(bloom_stops, 0.35 + 0.45 * cross_crest), cross_crest * 0.55, True)
 
-            # ── Layer 3: Living Ember Blooms (soft Gaussian thermal swells) ──
-            if bloom_cols:
-                for center_z, max_d, inv_sig_sq, env_scale, (bh1, bs1, bb1, bk1) in bloom_cols:
-                    dist = z - center_z
-                    if dist < 0.0:
-                        dist = -dist
-                    if dist <= max_d:
-                        w = env_scale * exp_fn(dist * dist * inv_sig_sq)
-                        if w > 0.004:
-                            if w > 1.0:
-                                w = 1.0
-                            uw = w * w * w * (w * (w * 6.0 - 15.0) + 10.0)
-                            dh = (bh1 - h) % 360.0
-                            if dh > 180.0:
-                                dh -= 360.0
-                            h = (h + dh * uw) % 360.0
-                            s = s + (bs1 - s) * uw
-                            b = b + (bb1 - b) * uw
-                            k = k + (bk1 - k) * uw
+            # Layer 3: Living Ember Blooms (soft Gaussian thermal swells)
+            for center_z, max_dist, inv_sig2, env_gain, bloom_col in bloom_cols:
+                dist = abs(z - center_z)
+                if dist <= max_dist:
+                    w = env_gain * exp(inv_sig2 * dist * dist)
+                    if w > 0.004:
+                        col = interp(col, bloom_col, w, True)
 
-            # ── Layer 4 + 5: Vertical Buoyancy, Macro Breath, Filament Shimmer ──
-            h = (h + hue_bias + shim_h[z]) % 360.0
-            b = (b * bg_bb + shim_b[z]) * bri_scale
-            if b < bri_lo:
-                b = bri_lo
-            elif b > bri_hi:
-                b = bri_hi
-
+            # Layer 4 + 5: Vertical Buoyancy, Macro Breath, Filament Shimmer
+            h, s, b, k = col
+            h = (h + hue_bias + shimmer_hue[z]) % 360.0
+            b = (b * bri_gain_bias + shimmer_bri[z]) * bri_scale
+            b = bri_lo if b < bri_lo else (bri_hi if b > bri_hi else b)
             incand = (b - bri_floor) * inv_incand_span
             incand = 0.0 if incand < 0.0 else (1.0 if incand > 1.0 else incand)
             s = s * sat_bias - 0.05 * incand
             s = 0.25 if s < 0.25 else (0.96 if s > 0.96 else s)
             k = k + 120.0 * incand
             k = 1500.0 if k < 1500.0 else (3200.0 if k > 3200.0 else k)
-
             raw_append((h, s, b, k))
 
         return self.damper.smooth(raw_zones, dt)
@@ -610,7 +490,16 @@ def main():
     if args.dry_run:
         run_dry_preview(args.variant, args.brightness, args.speed, args.fps)
     else:
-        run_live(args.variant, args.brightness, args.speed, args.fps, args.device)
+        mutex = UdpMutexLock(kind="fx-script")
+        try:
+            mutex.acquire()
+        except LiveOwnershipError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        try:
+            run_live(args.variant, args.brightness, args.speed, args.fps, args.device)
+        finally:
+            mutex.release()
 
 
 if __name__ == "__main__":

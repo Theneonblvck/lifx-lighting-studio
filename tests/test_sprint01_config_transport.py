@@ -29,7 +29,7 @@ from lib import fx_registry, lan_engine
 from effects import solstice, studio as effects_studio
 from cli import studio_cli
 from tests.mock_lifx import MockLifxFixture, assert_valid_lifx_header
-from tests._parallel import consume_pre_run, pre_run_module
+from tests._parallel import consume_pre_run, fork_heavy, pre_run_module, solo_timing
 
 
 PYTHON = "/usr/bin/python3"
@@ -47,21 +47,8 @@ def _loopback_transport(targets, **kwargs) -> lan_engine.TransportConfig:
     )
 
 
-_MOD_PREFIX = "tests.test_sprint01_config_transport."
-_MODULE_PARALLEL_TARGETS = (
-    "TestSprint01ResilientLoopbackTransport.test_net09_immediate_oserror_and_os_eperm_reconnect_and_safe_teardown",
-    "TestSprint01ResilientLoopbackTransport.test_net05_truthful_wait_live_and_reconnect_logging",
-    "TestSprint01ResilientLoopbackTransport.test_net08_virtual_purge_auto_join_dhcp_move_and_empty_refresh",
-    "TestSprint01ResilientLoopbackTransport.test_net04_delayed_boot_auto_attach_wire_packets_and_settle",
-    "TestSprint01ResilientLoopbackTransport.test_net03_nonblocking_offline_start_and_set_live_mode_false",
-    "TestSprint01ResilientLoopbackTransport.test_net02_multi_fixture_discovery_port_tracking_and_cli_status",
-    "TestSprint01ConfigAndConsolidation.test_arch04_isolated_python39_imports_and_standalone_cli",
-    "TestSprint01ConfigAndConsolidation.test_arch02_solstice_backward_compat_and_arch03_studio_validation",
-    "TestSprint01ConfigAndConsolidation.test_cfg02_dynamic_config_propagation_and_label_precedence",
-    "TestSprint01ResilientLoopbackTransport.test_net10_fast_shutdown_under_long_timeouts_no_resource_warnings",
-)
 def setUpModule():
-    pre_run_module(__name__, [_MOD_PREFIX + s for s in _MODULE_PARALLEL_TARGETS], max_workers=4)
+    pre_run_module(__name__, max_workers=4)
 
 
 class TestSprint01ConfigAndConsolidation(unittest.TestCase):
@@ -333,6 +320,7 @@ class TestSprint01ConfigAndConsolidation(unittest.TestCase):
         self.assertAlmostEqual(rend.comp.brightness_scale, 1.0, places=4)
         self.assertAlmostEqual(rend.comp.speed_scale, solstice.PALETTES["hearth"]["tempo"], places=4)
 
+    @fork_heavy(priority=85)
     def test_arch04_isolated_python39_imports_and_standalone_cli(self):
         if consume_pre_run(self):
             return
@@ -767,6 +755,7 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
         if errors:
             raise errors[0]
 
+    @solo_timing
     def test_net06_and_net07_nonblocking_refresh_and_readback(self):
         """Run S1-NET-06 (OrchestratorEngine) & S1-NET-07 (run_live_effect/solstice) concurrently on disjoint ports."""
         errors = []
@@ -866,13 +855,20 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
         errors = []
 
         def _check_run_live_dhcp():
+            holders2 = []
             try:
                 ports2 = []
                 for _ in range(3):
                     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                     s.bind(("127.0.0.1", 0))
                     ports2.append(s.getsockname()[1])
-                    s.close()
+                    holders2.append(s)
+
+                def _release_holder2(idx):
+                    sock = holders2[idx]
+                    if sock is not None:
+                        holders2[idx] = None
+                        sock.close()
 
                 cfg_rl = _loopback_transport(
                     [("127.0.0.1", ports2[0]), ("127.0.0.1", ports2[1]), ("127.0.0.1", ports2[2])],
@@ -881,6 +877,7 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
                     refresh_interval=0.15,
                 )
                 rl_stop = threading.Event()
+                _release_holder2(0)
                 rl_bot1 = MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24, port=ports2[0]).start()
                 rl_top2 = None
                 rl_bot3 = None
@@ -893,6 +890,7 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
                 rl_thread.start()
                 try:
                     self.assertTrue(rl_bot1.wait_for(lambda fx: len(fx.frames_510()) >= 2, timeout=2.0))
+                    _release_holder2(1)
                     rl_top2 = MockLifxFixture("d073d5780708", label="LightLines #1 (T)", zones_count=24, port=ports2[1]).start()
                     self.assertTrue(rl_top2.wait_for(lambda fx: len(fx.frames_510()) >= 2, timeout=2.0))
                     self.assertGreaterEqual(len(rl_top2.packets(117)), 1)
@@ -900,6 +898,7 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
 
                     rl_bot1.stop()
                     rl_bot1 = None
+                    _release_holder2(2)
                     rl_bot3 = MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24, port=ports2[2]).start()
                     self.assertTrue(rl_bot3.wait_for(lambda fx: len(fx.frames_510()) >= 2, timeout=2.0))
                     self.assertGreaterEqual(len(rl_bot3.packets(117)), 1)
@@ -912,17 +911,28 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
                             fx.stop()
             except Exception as exc:
                 errors.append(exc)
+            finally:
+                for sock in holders2:
+                    if sock is not None:
+                        sock.close()
 
         rl_checker = threading.Thread(target=_check_run_live_dhcp, daemon=True)
         rl_checker.start()
 
-        # Reserve 3 ports: p1 (initial Bottom), p2 (later Top), p3 (DHCP-moved Bottom)
+        # Reserve 3 ports held open until right before fixture bind (prevents parallel ephemeral port-steal)
         ports = []
+        holders = []
         for _ in range(3):
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.bind(("127.0.0.1", 0))
             ports.append(s.getsockname()[1])
-            s.close()
+            holders.append(s)
+
+        def _release_holder(idx):
+            sock = holders[idx]
+            if sock is not None:
+                holders[idx] = None
+                sock.close()
 
         cfg = _loopback_transport(
             [("127.0.0.1", ports[0]), ("127.0.0.1", ports[1]), ("127.0.0.1", ports[2])],
@@ -936,6 +946,7 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
         bot_p3 = None
         try:
             eng.start()
+            _release_holder(0)
             bot_p1 = MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24, port=ports[0]).start()
             self.assertTrue(bot_p1.wait_for(lambda _: eng.get_snapshot()["live_connected"], timeout=2.0))
 
@@ -948,6 +959,7 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
             bot_renderer_id = id(eng.active_slot.renderers["d073d577e61e"])
             bot_117_before = len(bot_p1.packets(117))
 
+            _release_holder(1)
             top_p2 = MockLifxFixture("d073d5780708", label="LightLines #1 (T)", zones_count=24, port=ports[1]).start()
             self.assertTrue(top_p2.wait_for(lambda _: len(top_p2.frames_510()) >= 3, timeout=2.0))
             self.assertGreaterEqual(len(top_p2.packets(117)), 1)
@@ -957,6 +969,7 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
 
             bot_p1.stop()
             bot_p1 = None
+            _release_holder(2)
             bot_p3 = MockLifxFixture("d073d577e61e", label="LightLines #2 (B)", zones_count=24, port=ports[2]).start()
             self.assertTrue(bot_p3.wait_for(lambda _: len(bot_p3.frames_510()) >= 3, timeout=2.0))
             self.assertGreaterEqual(len(bot_p3.packets(117)), 1)
@@ -971,6 +984,9 @@ class TestSprint01ResilientLoopbackTransport(unittest.TestCase):
             for fx in (bot_p1, top_p2, bot_p3):
                 if fx:
                     fx.stop()
+            for sock in holders:
+                if sock is not None:
+                    sock.close()
             rl_checker.join(timeout=5.0)
         if errors:
             raise errors[0]

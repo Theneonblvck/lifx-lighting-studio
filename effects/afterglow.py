@@ -35,6 +35,8 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from lib.lan_engine import (
+    LiveOwnershipError,
+    UdpMutexLock,
     ZoneDamper,
     clamp,
     run_dry_check,
@@ -244,9 +246,11 @@ class AfterglowRenderer:
 
             decay = math.exp(-dt_eff / 9.0)
             noise_amp = 0.002 * math.sqrt(dt_eff / 0.09)
+            rng_uniform = self.rng.uniform
+            shimmer = self.shimmer
             for i in range(self.zone_count):
-                nxt = self.shimmer[i] * decay + self.rng.uniform(-1.0, 1.0) * noise_amp
-                self.shimmer[i] = -0.02 if nxt < -0.02 else (0.02 if nxt > 0.02 else nxt)
+                nxt = shimmer[i] * decay + rng_uniform(-1.0, 1.0) * noise_amp
+                shimmer[i] = -0.02 if nxt < -0.02 else (0.02 if nxt > 0.02 else nxt)
 
         # Whole-strip hue drift + spatial span window (arc pulls toward deep hue_b end)
         wave_period = p["wave_period"]
@@ -263,30 +267,44 @@ class AfterglowRenderer:
         dim = 1.0 - 0.55 * arc
         bri_scale = dim * self.brightness
         swell = self.swell
-        denom = float(self.zone_count - 1) if self.zone_count > 1 else 1.0
+        swell_gain_env = 0.0
+        swell_center = 0.0
+        swell_inv_w2 = 0.0
+        if swell is not None:
+            u_sw = swell.elapsed / swell.duration
+            u_sw = 0.0 if u_sw < 0.0 else (1.0 if u_sw > 1.0 else u_sw)
+            swell_gain_env = swell.gain * (math.sin(math.pi * u_sw) ** 2.0)
+            swell_center = swell.origin + swell.speed * swell.elapsed
+            swell_inv_w2 = -1.0 / (swell.width * swell.width)
         wave_spatial_phase = two_pi * t_wave / (wave_period * 0.6)
 
         raw = []
+        raw_append = raw.append
         sin = math.sin
+        exp = math.exp
         shimmer = self.shimmer
         zc = self.zone_count
         inv_denom = (1.0 / float(zc - 1)) if zc > 1 else 0.0
         arc_bias = 0.35 * arc
+        base_hue_t = drift + arc_bias
         for i in range(zc):
             u = i * inv_denom
-            spatial = hue_span * sin(two_pi * u - wave_spatial_phase)
-            hue_t = drift + spatial + arc_bias
+            hue_t = base_hue_t + hue_span * sin(two_pi * u - wave_spatial_phase)
             hue_t = 0.0 if hue_t < 0.0 else (1.0 if hue_t > 1.0 else hue_t)
             hue = (hue_a + dh_span * hue_t) % 360.0
 
-            boost = swell.boost(i) if swell is not None else 0.0
+            if swell_gain_env > 0.0:
+                dz = i - swell_center
+                boost = swell_gain_env * exp(dz * dz * swell_inv_w2)
+            else:
+                boost = 0.0
             level = breath + shimmer[i] + boost
             level = 0.0 if level < 0.0 else (1.0 if level > 1.0 else level)
             bri = (bri_lo + bri_span * (level ** 1.4)) * bri_scale
             bri = 0.008 if bri < 0.008 else (0.92 if bri > 0.92 else bri)
             sat = sat_hi - sat_delta * level
             sat = 0.0 if sat < 0.0 else (1.0 if sat > 1.0 else sat)
-            raw.append((hue, sat, bri, kelvin))
+            raw_append((hue, sat, bri, kelvin))
 
         return self.damper.smooth(raw, dt)
 
@@ -365,7 +383,16 @@ def main():
     if args.dry_run:
         run_dry_preview(args.variant, args.brightness, args.speed, args.fps)
     else:
-        run_live(args.variant, args.brightness, args.speed, args.fps, args.device)
+        mutex = UdpMutexLock(kind="fx-script")
+        try:
+            mutex.acquire()
+        except LiveOwnershipError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        try:
+            run_live(args.variant, args.brightness, args.speed, args.fps, args.device)
+        finally:
+            mutex.release()
 
 
 if __name__ == "__main__":

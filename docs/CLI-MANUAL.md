@@ -45,7 +45,7 @@ Running `lifx-studio` with no subcommand launches the **Interactive TrueColor TU
 
 | Flag | Default | Description |
 |---|---|---|
-| `--live` | auto | Force live LAN UDP `56700` streaming on startup (even if another streamer is running). |
+| `--live` | auto | Require live LAN UDP `56700` streaming on startup (exits non-zero cleanly with `--takeover` guidance if another streamer owns UDP `56700`; never dual-streams). |
 | `--preview` | off | Launch in safe virtual preview mode (zero UDP packets; full 24-zone terminal rendering). |
 | `--takeover` | off | Stop conflicting local streamers & unload competing LaunchAgents, then stream live. |
 | `--preset <name>` | `solstice` | Initial built-in or custom preset to load into the TUI. |
@@ -60,7 +60,7 @@ Running `lifx-studio` with no subcommand launches the **Interactive TrueColor TU
 
 LIFX LAN animations rely on exclusive ownership of UDP `56700` zone writes per fixture — two concurrent streamers will visibly flicker against each other. `lifx-studio` enforces single-owner discipline across every mode:
 
-- **Live Owner Tracking (`LiveOwnerLock`):** Live TUI sessions, foreground `play`/`orchestrate` runs, and detached `_daemon` processes hold `fcntl.flock`-locked owner records under `.runtime/live_owners/<pid>.json`. Token-aware command classification (`cli/deploy.py`) detects live TUIs, CLI streams, daemons, standalone scripts (including `afterglow.py`, `night_sky.py`, `night-sky.py`, `solstice.py`, `studio.py`), and legacy scripts while ignoring read-only commands (`list`, `status`, `ctl`, `--preview`) and non-Python editors.
+- **Live Owner Tracking & Mutex (`LiveOwnerLock` + `udp56700.lock`):** Live TUI sessions, foreground `play`/`orchestrate` runs, detached `_daemon` processes, and standalone `effects/*.py` scripts hold an exclusive non-blocking `fcntl.flock` UDP `56700` mutex (`0700` `/tmp/lifx-studio-<uid>/udp56700.lock` on real LAN) alongside per-PID owner markers under `.runtime/live_owners/<pid>.json`. Token-aware command classification (`cli/deploy.py`) detects live TUIs, CLI streams, `-m` module invocations, daemons, standalone scripts (`afterglow.py`, `night_sky.py`, `night-sky.py`, `solstice.py`, `studio.py`), and legacy scripts while ignoring read-only commands (`list`, `status`, `ctl`, `--preview`) and non-Python editors. Without `--takeover`, `play`, `orchestrate`, `--live`, `_daemon`, and standalone scripts fail fast cleanly rather than dual-streaming.
 - **No external streamer detected** → Interactive TUI and daemons start in non-blocking live mode: if LAN fixtures are temporarily offline at boot, the engine stays in **`[WAIT]`** (auto-retrying discovery in the background without silently downgrading to eternal preview) and attaches **`[LIVE]`** automatically the instant fixtures appear. Background periodic refresh tracks DHCP IP changes and newly powered fixtures without stalling the 20 Hz frame loop.
 - **External streamer already running** → Interactive TUI opens in **Safe Virtual Preview Mode** (zero UDP egress) and displays an amber warning banner (plus live detached-daemon IPC telemetry when a studio daemon is running). Press **`d` → `1`** inside the TUI (or pass `--takeover`) to cleanly take over hardware.
 - **Safe Wizard & Deploy Handoff:** Deploying a daemon or LaunchAgent from inside a live TUI (via `d` or `W`) releases the TUI's live socket and `LiveOwnerLock` *before* stopping conflicts or launching the daemon, preventing both dual-streamer overlap and TUI self-termination.
@@ -338,7 +338,7 @@ lifx-studio ctl tune [--brightness <f>] [--speed <f>] [--hue-shift <deg>] [--sat
 Deploy presets or playlists persistently, or stop all active streamers cleanly.
 
 ```bash
-# Deploy detached background daemon (target: <preset> or playlist:<name>)
+# Deploy detached background daemon (target: <preset>, <preset>:<variant>, or playlist:<name>)
 lifx-studio deploy daemon <target> [MODIFIER FLAGS] [--fps 20] [--device all] [--once] [--dry-run]
 
 # Install & bootstrap persistent macOS LaunchAgent (KeepAlive + RunAtLoad)
@@ -366,16 +366,16 @@ lifx-studio wizard [mood|fx|show|deploy] [--no-lan]
 | `config/devices.yaml` | Canonical fixture labels, MACs, fallback IPs, zone counts, and legacy BoomAudio settings (parsed directly by `lib/lan_engine.py`). |
 | `config/custom_presets.json` | Persisted custom modified presets (`version: 1`, atomic writes, strict `allow_nan=False`). |
 | `config/playlists.json` | Persisted multi-cue orchestration shows (`version: 1`, atomic writes, strict `allow_nan=False`). |
-| `.runtime/studio.pid` | PID of the currently deployed detached background daemon (removed cleanly on stop). |
-| `.runtime/studio.state.json` | Lifecycle snapshot of the deployed daemon (`pid`, `running`, `alive`, `mode`, `target`, `modifiers`, `started_at`, `stopped_at`, `log_file`). |
+| `.runtime/studio.pid` | Self-owned PID written by the running daemon (including LaunchAgent `KeepAlive` respawns) right after IPC binds and removed cleanly on stop. |
+| `.runtime/studio.state.json` | Lifecycle snapshot of the deployed daemon (`pid`, `running`, `alive`, `mode`, `target`, `modifiers`, `started_at`, `stopped_at`, `log_file`, `socket`). |
 | `.runtime/studio.log` | Combined stdout/stderr log for detached background daemons. |
-| `.runtime/studio.sock` | Local `0600` Unix domain IPC socket for `ctl` / `status` (falls back automatically to `/tmp/lifx-studio-<hash>.sock` with pointer `.runtime/studio.sock.path` when path exceeds macOS's 98-byte safety cap). |
-| `.runtime/live_owners/<pid>.json` | `fcntl.flock`-locked live-streamer ownership markers (automatically pruned after crashes/SIGKILL). |
+| `.runtime/studio.sock` | Local `0600` Unix domain IPC socket for `ctl` / `status` (falls back automatically to `0700` `/tmp/lifx-studio-<uid>/<hash>.sock` with pointer `.runtime/studio.sock.path` when path exceeds macOS's 98-byte safety cap). |
+| `.runtime/live_owners/<pid>.json` | `fcntl.flock`-locked live-streamer ownership markers paired with the exclusive `udp56700.lock` mutex (automatically pruned after crashes/SIGKILL). |
 | `~/Library/LaunchAgents/com.lifx-lighting-studio.fx.plist` | Persistent macOS LaunchAgent descriptor (`KeepAlive: true`, `RunAtLoad: true`). |
 | `~/Library/Logs/lifx-lighting-studio.log` | Stdout/stderr log when running under `launchd`. |
 
 ### Identifier Validation & Corrupt-JSON Non-Clobbering
-- **New custom preset & playlist names** must match `^[A-Za-z][A-Za-z0-9_-]{0,63}$` — rejecting empty/whitespace names, bare digits (`2`, `123` that collide with TUI jump hotkeys), reserved prefixes (`playlist:`, `preset:`), `:`, `@`, `/`, `\`, `..`, leading `-`, and built-in preset names. Pre-existing legacy names (such as a saved custom preset `"2"`) remain readable, resolvable, playable, and deletable for backward compatibility.
+- **New custom preset & playlist names** are lowercased with whitespace normalized to `_` and must match `^[a-z0-9][a-z0-9_-]{0,63}$` while rejecting bare digits (`2`, `123` that collide with TUI jump hotkeys), empty/whitespace names, reserved prefixes (`playlist:`, `preset:`), `:`, `@`, `/`, `\`, leading `.` or `-`, control chars, and built-in preset names. Lookups match exact keys first (so pre-existing legacy names such as `"2"` remain readable, playable, and deletable) and fall back to normalized identifiers (e.g., `"Warm Glow"` resolves `"warm_glow"`).
 - **Corrupt JSON protection:** Read-only operations (`list`, `play <builtin>`, TUI catalog) survive malformed or partially corrupt `custom_presets.json` / `playlists.json` by skipping invalid entries (warning on `stderr` in CLI mode and staying silent over the TUI alt-screen) without modifying disk. All mutators (`save_*`, `delete_*`) open with `strict=True` and raise `ConfigLoadError` rather than overwriting or clobbering a damaged user config file.
 
 ### `config/custom_presets.json` Schema

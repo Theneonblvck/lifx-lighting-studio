@@ -1,46 +1,36 @@
 """
-Lightweight Local Unix Domain Socket IPC Server & Client for LIFX Lighting Studio.
+Lightweight Local Unix Domain Socket IPC Server & Client for LIFX Lighting Studio (L2).
 
 Provides zero-dependency JSON-line telemetry and hot live control over AF_UNIX
-so `lifx-studio status` and `lifx-studio ctl` can inspect and drive a running
-daemon without cold-restarting or snapping fixture colors.
+with monotonic per-client deadlines, bounded <=0.4s shutdown, macOS O_NONBLOCK
+busy-reject safety, partial custom-preset modifier preservation, and zero imports
+from cli/ (strictly acyclic DAG over L0/L1/L2).
 """
 
 import json
-import math
 import os
 import select
 import socket
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
-from cli import deploy
+from lib.fx_store import ConfigLoadError, resolve_preset
+from lib.lan_color import ModifierSpec, VALID_MODIFIER_KEYS
+from lib.runtime_io import (
+    atomic_write_text,
+    ensure_secure_tmp_dir,
+    get_runtime_dir,
+    get_sock_pointer_file,
+    reject_non_finite_json,
+    require_finite_nonneg,
+    resolve_ipc_socket_path,
+    secure_tmp_dir_path,
+)
 
 DEFAULT_CLIENT_TIMEOUT = 0.5
 DEFAULT_MAX_REQUEST_BYTES = 65536
-_VALID_MODIFIER_KEYS = frozenset((
-    "brightness",
-    "speed",
-    "hue_shift",
-    "sat_scale",
-    "kelvin_offset",
-    "flip_vertical",
-    "mirror_horizontal",
-))
-
-
-def _reject_non_finite_json(token: str):
-    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
-
-
-def _require_finite_nonneg(name: str, value) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"'{name}' must be a finite number (got {type(value).__name__}: {value!r})")
-    fval = float(value)
-    if not math.isfinite(fval) or fval < 0.0:
-        raise ValueError(f"'{name}' must be a finite number >= 0 (got {value!r})")
-    return fval
+STOP_DEADLINE_SEC = 0.4
 
 
 class DaemonIPCError(RuntimeError):
@@ -50,7 +40,7 @@ class DaemonIPCError(RuntimeError):
 def _resolve_client_socket_path(sock_path: Optional[str] = None, runtime_dir: Optional[str] = None) -> str:
     if sock_path:
         return sock_path
-    ptr = deploy.get_sock_pointer_file(runtime_dir)
+    ptr = get_sock_pointer_file(runtime_dir)
     if os.path.exists(ptr):
         try:
             with open(ptr, "r", encoding="utf-8") as fh:
@@ -59,7 +49,7 @@ def _resolve_client_socket_path(sock_path: Optional[str] = None, runtime_dir: Op
                 return pointed
         except OSError:
             pass
-    return deploy.resolve_ipc_socket_path(runtime_dir)
+    return resolve_ipc_socket_path(runtime_dir)
 
 
 class DaemonIPCServer:
@@ -77,10 +67,10 @@ class DaemonIPCServer:
         max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
     ):
         self.engine = engine
-        self.runtime_dir = deploy.get_runtime_dir(runtime_dir)
-        self.sock_path = sock_path or deploy.resolve_ipc_socket_path(self.runtime_dir)
-        self.mode = mode
-        self.target = target
+        self.runtime_dir = get_runtime_dir(runtime_dir)
+        self.sock_path = sock_path or resolve_ipc_socket_path(self.runtime_dir, ensure_dir=True)
+        self._fallback_mode = mode
+        self._fallback_target = target
         self.started_at = time.monotonic() if started_at is None else float(started_at)
         self.client_timeout = max(0.05, min(0.5, float(client_timeout)))
         self.max_request_bytes = max(256, min(DEFAULT_MAX_REQUEST_BYTES, int(max_request_bytes)))
@@ -93,7 +83,7 @@ class DaemonIPCServer:
         self._client_sem = threading.Semaphore(8)
         self._clients_lock = threading.Lock()
         self._client_threads: List[threading.Thread] = []
-        self._meta_lock = threading.Lock()
+        self._active_conns: Set[socket.socket] = set()
 
     def _probe_existing_socket(self) -> bool:
         """Return True if another live listener is actively accepting connections on sock_path."""
@@ -115,7 +105,9 @@ class DaemonIPCServer:
             return
 
         parent = os.path.dirname(os.path.abspath(self.sock_path))
-        if parent:
+        if parent == secure_tmp_dir_path():
+            ensure_secure_tmp_dir()
+        elif parent:
             os.makedirs(parent, exist_ok=True)
 
         if os.path.lexists(self.sock_path):
@@ -135,7 +127,7 @@ class DaemonIPCServer:
             srv.listen(8)
             srv.setblocking(False)
             self._bound_ino = os.stat(self.sock_path).st_ino
-        except Exception:
+        except BaseException:
             try:
                 srv.close()
             except OSError:
@@ -143,15 +135,11 @@ class DaemonIPCServer:
             raise
 
         self._srv_sock = srv
-        # Write pointer file if socket sits outside runtime_dir (macOS <=98B fallback)
         try:
             real_rdir = os.path.realpath(self.runtime_dir)
             real_sdir = os.path.dirname(os.path.realpath(self.sock_path))
             if real_sdir != real_rdir:
-                deploy._atomic_write_text(
-                    deploy.get_sock_pointer_file(self.runtime_dir),
-                    f"{self.sock_path}\n",
-                )
+                atomic_write_text(get_sock_pointer_file(self.runtime_dir), f"{self.sock_path}\n")
                 self._wrote_pointer = True
         except OSError:
             pass
@@ -166,15 +154,29 @@ class DaemonIPCServer:
 
     def stop(self):
         self._stop_event.set()
+        stop_deadline = time.monotonic() + STOP_DEADLINE_SEC
+
+        # Unblock any in-flight client recv() immediately so stop() finishes well inside 0.4s
+        with self._clients_lock:
+            conns = list(self._active_conns)
+            threads = list(self._client_threads)
+        for conn in conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
         if self._accept_thread and self._accept_thread.is_alive():
-            self._accept_thread.join(timeout=1.5)
+            rem = max(0.02, stop_deadline - time.monotonic())
+            self._accept_thread.join(timeout=rem)
         self._accept_thread = None
 
-        with self._clients_lock:
-            threads = list(self._client_threads)
         for th in threads:
             if th.is_alive():
-                th.join(timeout=self.client_timeout + 0.5)
+                rem = stop_deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                th.join(timeout=rem)
         with self._clients_lock:
             self._client_threads = [t for t in self._client_threads if t.is_alive()]
 
@@ -191,14 +193,12 @@ class DaemonIPCServer:
                 st = os.stat(self.sock_path)
                 if st.st_ino == self._bound_ino:
                     os.unlink(self.sock_path)
-            except FileNotFoundError:
-                pass
-            except OSError:
+            except (FileNotFoundError, OSError):
                 pass
             self._bound_ino = None
 
         if self._wrote_pointer:
-            ptr = deploy.get_sock_pointer_file(self.runtime_dir)
+            ptr = get_sock_pointer_file(self.runtime_dir)
             try:
                 if os.path.exists(ptr):
                     with open(ptr, "r", encoding="utf-8") as fh:
@@ -210,10 +210,13 @@ class DaemonIPCServer:
             self._wrote_pointer = False
 
     def build_telemetry(self) -> Dict[str, Any]:
-        snap = self.engine.get_snapshot()
-        with self._meta_lock:
-            mode = "playlist" if snap.get("playlist") else self.mode
-            target = snap.get("playlist") or snap.get("preset") or self.target
+        try:
+            snap = self.engine.get_snapshot(include_frames=False)
+        except TypeError:
+            snap = self.engine.get_snapshot()
+        pl_name = snap.get("playlist")
+        mode = "playlist" if pl_name else ("preset" if snap.get("preset") else self._fallback_mode)
+        target = pl_name or snap.get("preset") or self._fallback_target
         fixtures = [
             {
                 "serial": f.get("serial"),
@@ -227,7 +230,7 @@ class DaemonIPCServer:
         ]
         cue_dur = float(snap.get("cue_duration") or 0.0)
         cue_el = float(snap.get("cue_elapsed") or 0.0)
-        cue_rem = max(0.0, round(cue_dur - cue_el, 2)) if snap.get("playlist") else 0.0
+        cue_rem = max(0.0, round(cue_dur - cue_el, 2)) if pl_name else 0.0
         return {
             "pid": os.getpid(),
             "uptime_sec": round(max(0.0, time.monotonic() - self.started_at), 2),
@@ -250,7 +253,7 @@ class DaemonIPCServer:
             "readback_verified": int(snap.get("readback_verified", 0)),
             "xfading": bool(snap.get("xfading")),
             "xfade_progress": round(float(snap.get("xfade_progress", 1.0)), 3),
-            "playlist": snap.get("playlist"),
+            "playlist": pl_name,
             "cue_index": int(snap.get("cue_index", 0)),
             "cue_total": int(snap.get("cue_total", 0)),
             "cue_elapsed": round(cue_el, 2),
@@ -265,7 +268,7 @@ class DaemonIPCServer:
             return
         while not self._stop_event.is_set():
             try:
-                readable, _, _ = select.select([srv], [], [], 0.1)
+                readable, _, _ = select.select([srv], [], [], 0.05)
             except (OSError, ValueError):
                 break
             if not readable:
@@ -277,7 +280,12 @@ class DaemonIPCServer:
 
             if not self._client_sem.acquire(blocking=False):
                 try:
+                    # macOS inherits O_NONBLOCK from listening socket; switch to bounded blocking send
+                    conn.setblocking(True)
+                    conn.settimeout(0.15)
                     self._send_json(conn, {"ok": False, "error": "IPC server busy"})
+                except OSError:
+                    pass
                 finally:
                     try:
                         conn.close()
@@ -304,12 +312,20 @@ class DaemonIPCServer:
             pass
 
     def _handle_client(self, conn: socket.socket):
+        with self._clients_lock:
+            self._active_conns.add(conn)
         try:
-            conn.settimeout(self.client_timeout)
+            conn.setblocking(True)
+            deadline = time.monotonic() + self.client_timeout
             buf = bytearray()
             too_large = False
             timed_out = False
-            while True:
+            while not self._stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    timed_out = True
+                    break
+                conn.settimeout(remaining)
                 try:
                     chunk = conn.recv(4096)
                 except socket.timeout:
@@ -326,6 +342,10 @@ class DaemonIPCServer:
                     too_large = True
                     break
 
+            if self._stop_event.is_set():
+                return
+
+            conn.settimeout(min(0.2, self.client_timeout))
             if too_large:
                 self._send_json(conn, {"ok": False, "error": f"Request exceeds {self.max_request_bytes} bytes"})
                 return
@@ -342,7 +362,7 @@ class DaemonIPCServer:
                 return
 
             try:
-                req = json.loads(line.decode("utf-8"), parse_constant=_reject_non_finite_json)
+                req = json.loads(line.decode("utf-8"), parse_constant=reject_non_finite_json)
             except (UnicodeDecodeError, ValueError) as exc:
                 self._send_json(conn, {"ok": False, "error": f"Malformed JSON request: {exc}"})
                 return
@@ -354,6 +374,8 @@ class DaemonIPCServer:
             resp = self._dispatch(req)
             self._send_json(conn, resp)
         finally:
+            with self._clients_lock:
+                self._active_conns.discard(conn)
             try:
                 conn.close()
             except OSError:
@@ -361,8 +383,6 @@ class DaemonIPCServer:
             self._client_sem.release()
 
     def _dispatch(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        from lib.fx_registry import ConfigLoadError, ModifierSpec
-
         cmd = str(req.get("cmd") or "").strip().lower()
         try:
             if cmd in ("status", "ping"):
@@ -375,25 +395,26 @@ class DaemonIPCServer:
                 variant = req.get("variant")
                 if variant is not None and not isinstance(variant, str):
                     return {"ok": False, "error": "'variant' must be a string or null"}
-                trans = _require_finite_nonneg("transition_sec", req.get("transition_sec", 3.5))
+                trans = require_finite_nonneg("transition_sec", req.get("transition_sec", 3.5))
                 mods_raw = req.get("modifiers")
                 mods_spec = None
                 if mods_raw is not None:
                     if not isinstance(mods_raw, dict):
                         return {"ok": False, "error": "'modifiers' must be a JSON object"}
-                    unknown_m = sorted(set(mods_raw.keys()) - _VALID_MODIFIER_KEYS)
+                    unknown_m = sorted(set(mods_raw.keys()) - VALID_MODIFIER_KEYS)
                     if unknown_m:
                         return {"ok": False, "error": f"Unknown modifier field(s): {', '.join(unknown_m)}"}
-                    mods_spec = ModifierSpec.from_dict(mods_raw)
+                    # Merge partial modifiers onto resolved custom preset defaults instead of clobbering
+                    _, _, base_mods, _ = resolve_preset(pname.strip(), variant_override=variant, emit_stderr=False)
+                    merged = base_mods.to_dict()
+                    merged.update(mods_raw)
+                    mods_spec = ModifierSpec.from_dict(merged)
                 self.engine.load_preset(
                     pname.strip(),
                     variant=variant,
                     modifiers=mods_spec,
                     transition_sec=min(30.0, trans),
                 )
-                with self._meta_lock:
-                    self.mode = "preset"
-                    self.target = pname.strip()
                 return {
                     "ok": True,
                     "message": f"Switched to preset '{pname.strip()}'",
@@ -408,9 +429,6 @@ class DaemonIPCServer:
                 if loop_override is not None and not isinstance(loop_override, bool):
                     return {"ok": False, "error": "'loop' must be a boolean true/false"}
                 self.engine.start_playlist(pl_name.strip(), loop_override=loop_override)
-                with self._meta_lock:
-                    self.mode = "playlist"
-                    self.target = pl_name.strip()
                 return {
                     "ok": True,
                     "message": f"Started playlist '{pl_name.strip()}'",
@@ -418,14 +436,14 @@ class DaemonIPCServer:
                 }
 
             if cmd == "next_cue":
-                snap = self.engine.get_snapshot()
+                snap = self.engine.get_snapshot(include_frames=False)
                 if not snap.get("playlist"):
                     return {"ok": False, "error": "No active playlist running"}
                 self.engine.next_cue()
                 return {"ok": True, "message": "Advanced to next cue", "telemetry": self.build_telemetry()}
 
             if cmd == "prev_cue":
-                snap = self.engine.get_snapshot()
+                snap = self.engine.get_snapshot(include_frames=False)
                 if not snap.get("playlist"):
                     return {"ok": False, "error": "No active playlist running"}
                 self.engine.prev_cue()
@@ -451,7 +469,7 @@ class DaemonIPCServer:
                 mods = req.get("modifiers")
                 if not isinstance(mods, dict) or not mods:
                     return {"ok": False, "error": "Missing non-empty 'modifiers' object"}
-                unknown = sorted(set(mods.keys()) - _VALID_MODIFIER_KEYS)
+                unknown = sorted(set(mods.keys()) - VALID_MODIFIER_KEYS)
                 if unknown:
                     return {"ok": False, "error": f"Unknown modifier field(s): {', '.join(unknown)}"}
                 self.engine.update_modifiers(**mods)
@@ -462,7 +480,7 @@ class DaemonIPCServer:
                 return {"ok": True, "message": "Reset live modifiers to defaults", "telemetry": self.build_telemetry()}
 
             if cmd == "cycle_variant":
-                trans = _require_finite_nonneg("transition_sec", req.get("transition_sec", 2.5))
+                trans = require_finite_nonneg("transition_sec", req.get("transition_sec", 2.5))
                 nxt = self.engine.cycle_variant(transition_sec=min(30.0, trans))
                 if not nxt:
                     return {"ok": False, "error": "Active preset has no sub-variants"}
@@ -490,9 +508,10 @@ def send_daemon_command(
     if not os.path.exists(target_sock):
         raise DaemonIPCError(f"No running studio daemon IPC socket found at '{target_sock}'")
 
+    deadline = time.monotonic() + max(0.05, float(timeout))
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    client.settimeout(timeout)
     try:
+        client.settimeout(max(0.05, deadline - time.monotonic()))
         try:
             client.connect(target_sock)
         except OSError as exc:
@@ -503,6 +522,10 @@ def send_daemon_command(
 
         chunks = bytearray()
         while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise DaemonIPCError("Timed out waiting for daemon IPC response")
+            client.settimeout(rem)
             part = client.recv(8192)
             if not part:
                 break
